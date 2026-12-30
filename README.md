@@ -1,7 +1,7 @@
 # minijinja (Blood)
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/minijinja@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/minijinja@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Pure-Blood port of Rust's [`mitsuhiko/minijinja`](https://github.com/mitsuhiko/minijinja) Jinja2 template engine for **Blood `v0.0.26`**.
@@ -154,24 +154,25 @@ blood lint
 ---
 
 <!-- blood-libs:benchmarks:start -->
-## Benchmarks (Blood `v0.0.26` vs Rust `1.101`)
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `mitsuhiko/minijinja` 3.1.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`4073554972409097289`), ABBA interleaving, and `5×` liveness gates. Full harness and all 14 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `mitsuhiko/minijinja` 3.1.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`4073554972409097289`), ABBA interleaving, and `5×` liveness gates. Full harness and all 22 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Parse, compile, and render an HTML Jinja2 template (loops, conditionals, filters, macros, autoescaping) over 120 tabular records (45,007 B HTML output).
 
 | Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
 |---|---:|---:|---|
-| **Native x86_64 speed** (median, 15 ABBA) | 3.422 ms/call | 0.394 ms/call | Rust 8.68× faster |
-| **Native Peak RSS** (`/usr/bin/time -v`) | 3228 KiB | 3500 KiB | -8% |
-| **Native ELF binary** (stripped release) | 680.5 KiB | 1256.4 KiB | -46% |
-| **Release build time** (cold) | 6.0s | 18.2s | 3.0× faster Blood build |
-| **WASM32 speed** (Node V8, 0 host imports) | 7.646 ms/call | 0.681 ms/call | Rust 11.23× faster |
-| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 562.1 KiB / **201.0 KiB** | 938.3 KiB / 314.4 KiB | -36% gzip |
-| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 412.4 KiB / **167.0 KiB** | 569.5 KiB / 229.3 KiB | -27% gzip |
-| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=38 executed=38 passed=38 failed=0 skipped=0 refused=0` (2.12s) | — | 0 failed, 0 refused |
+| **Native x86_64 speed** (median, 15 ABBA) | 0.188 ms/call | 0.407 ms/call | **Blood 2.17× faster** |
+| **`v0.1.0` → `v0.2.0` speedup** | `3.422 ms` → **`0.188 ms`** | — | **18.20× faster** (25.21× in WASM) |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2468 KiB | 3364 KiB | -27% |
+| **Native ELF binary** (stripped release) | 758.1 KiB | 1256.4 KiB | -40% |
+| **Release build time** (cold) | 8.6s | 13.4s | 1.6× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.303 ms/call | 0.678 ms/call | **Blood 2.23× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 652.0 KiB / **230.9 KiB** | 938.3 KiB / 314.4 KiB | -27% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 453.2 KiB / **182.1 KiB** | 569.5 KiB / 229.3 KiB | -21% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=44 executed=44 passed=44 failed=0 skipped=0 refused=0` (1.70s) | — | 0 failed, 0 refused |
 
-> **Honest note:** Rust `minijinja` compiles templates into a flat bytecode VM with zero-copy `Cow<str>` slices, whereas this initial Blood port evaluates the AST with per-node string/value allocations (clear future optimization target). Blood produces a 46% smaller native binary and 27–36% smaller gzipped WASM with 0 `unsafe`.
+> **Honest note:** In `v0.2.0`, zero-copy template/context borrowing, reusable loop/macro frames, and chunked `std.text.Builder` output delivered an **18.2× speedup** over `v0.1.0` (`3.422 ms` → `0.188 ms`), making zero-`unsafe` Blood **2.17× faster natively** and **2.23× faster in WASM32** than Rust `minijinja`, with 27% lower RSS and 40% smaller native ELF.
 <!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
