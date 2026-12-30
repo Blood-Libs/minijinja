@@ -1,0 +1,190 @@
+/// Abstract Syntax Tree (AST) for Jinja2 / MiniJinja templates and expressions.
+namespace minijinja
+
+/// Parsed template representation.
+pub struct TemplateAst {
+    pub name: str
+    pub body: Vec<Stmt>
+}
+
+/// Statement AST node with source span.
+pub struct Stmt {
+    pub kind: StmtKind
+    pub span: Span
+}
+
+/// Assignment target in `set`, `for`, or `with` statements.
+pub enum AssignTarget {
+    Var(str)
+    Attr { root: str, attrs: Vec<str> }
+    Tuple(Vec<AssignTarget>)
+}
+
+/// Single `target = expr` binding inside `{% with ... %}`.
+pub struct WithBinding {
+    pub target: AssignTarget
+    pub value: Expr
+}
+
+/// Single `name [as alias]` entry inside `{% from ... import ... %}`.
+pub struct ImportName {
+    pub name: str
+    pub alias: str
+}
+
+/// Statement variants covering full Jinja2 / MiniJinja block grammar.
+pub enum StmtKind {
+    EmitRaw(str)
+    EmitExpr(Expr)
+    If {
+        cond: Expr
+        true_body: Vec<Stmt>
+        false_body: Vec<Stmt>
+    }
+    For {
+        target: AssignTarget
+        iter: Expr
+        filter_expr: Option<Expr>
+        recursive: bool
+        body: Vec<Stmt>
+        else_body: Vec<Stmt>
+    }
+    Set {
+        target: AssignTarget
+        value: Expr
+    }
+    SetBlock {
+        target: AssignTarget
+        filter: Option<Expr>
+        body: Vec<Stmt>
+    }
+    With {
+        bindings: Vec<WithBinding>
+        body: Vec<Stmt>
+    }
+    FilterBlock {
+        filter: Expr
+        body: Vec<Stmt>
+    }
+    AutoEscape {
+        mode: Expr
+        body: Vec<Stmt>
+    }
+    Macro {
+        name: str
+        params: Vec<str>
+        defaults: Vec<Expr>
+        body: Vec<Stmt>
+    }
+    CallBlock {
+        callee: Expr
+        call_args: Vec<CallArg>
+        caller_params: Vec<str>
+        caller_defaults: Vec<Expr>
+        body: Vec<Stmt>
+    }
+    Extends {
+        template: Expr
+    }
+    Block {
+        name: str
+        required: bool
+        body: Vec<Stmt>
+    }
+    Include {
+        template: Expr
+        ignore_missing: bool
+    }
+    Import {
+        template: Expr
+        alias: str
+    }
+    FromImport {
+        template: Expr
+        names: Vec<ImportName>
+    }
+    Do {
+        expr: Expr
+    }
+    Break
+    Continue
+}
+
+/// Unary operator kind.
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Not
+    Neg
+}
+
+/// Binary operator kind.
+@derive(Copy, Eq, Show)
+pub enum BinOp {
+    Or
+    And
+    Add
+    Sub
+    Concat
+    Mul
+    Div
+    FloorDiv
+    Rem
+    Pow
+}
+
+/// Comparison operator kind (used in chained comparisons).
+@derive(Copy, Eq, Show)
+pub enum CompareOp {
+    Eq
+    Ne
+    Lt
+    Lte
+    Gt
+    Gte
+    In
+    NotIn
+}
+
+/// One step in a chained comparison expression (`a < b <= c`).
+pub struct ComparePart {
+    pub op: CompareOp
+    pub rhs: Expr
+}
+
+/// Function, filter, or test call argument.
+pub enum CallArg {
+    Pos(Expr)
+    Kwarg { name: str, value: Expr }
+    PosSplat(Expr)
+    KwargSplat(Expr)
+}
+
+/// Key-value pair in a dictionary literal `{ k: v }`.
+pub struct MapExprEntry {
+    pub key: Expr
+    pub value: Expr
+}
+
+/// Expression AST node with source span.
+pub struct Expr {
+    pub kind: ExprKind
+    pub span: Span
+}
+
+/// Expression variants covering full Jinja2 / MiniJinja expression grammar.
+pub enum ExprKind {
+    Var(str)
+    Const(Value)
+    Unary { op: UnaryOp, expr: Expr }
+    Binary { op: BinOp, left: Expr, right: Expr }
+    Compare { left: Expr, ops: Vec<ComparePart> }
+    IfExpr { cond: Expr, true_expr: Expr, false_expr: Option<Expr> }
+    Filter { name: str, expr: Option<Expr>, args: Vec<CallArg> }
+    Test { name: str, expr: Expr, args: Vec<CallArg> }
+    GetAttr { expr: Expr, name: str }
+    GetItem { expr: Expr, index: Expr }
+    Slice { expr: Expr, start: Option<Expr>, stop: Option<Expr>, step: Option<Expr> }
+    Call { expr: Expr, args: Vec<CallArg> }
+    List(Vec<Expr>)
+    Map(Vec<MapExprEntry>)
+}

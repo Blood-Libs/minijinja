@@ -1,0 +1,355 @@
+/// End-to-end tests: control flow, loops, macros + caller, inheritance + super, MemLoader,
+/// autoescape HTML/JSON, UndefinedBehavior, recursion limits, and real LLM chat templates.
+namespace minijinja
+
+test "for loop variables else filter unpacking recursive break continue" {
+    let ctx = Value.from_json_str("{\"items\": [\"a\", \"b\", \"c\"], \"empty\": []}")?
+    let tpl = "{% for x in items %}{{ loop.index }}/{{ loop.index0 }}/{{ loop.revindex }}/{{ loop.revindex0 }}/{{ loop.first }}/{{ loop.last }}/{{ loop.length }}:{{ x }};{% endfor %}"
+    assert render_str(tpl, ctx)? == "1/0/3/2/True/False/3:a;2/1/2/1/False/False/3:b;3/2/1/0/False/True/3:c;"
+
+    assert render_str("{% for x in empty %}X{% else %}NONE{% endfor %}", ctx)? == "NONE"
+    assert render_str("{% for x in [1,2,3,4,5] if x is even %}{{ x }}{% endfor %}", ctx)? == "24"
+    assert render_str("{% for k, v in {'a': 1, 'b': 2}|items %}{{ k }}={{ v }};{% endfor %}", ctx)? == "a=1;b=2;"
+    assert render_str("{% for x in [1,2,3,4] %}{% if x == 2 %}{% continue %}{% endif %}{% if x == 4 %}{% break %}{% endif %}{{ x }}{% endfor %}", ctx)? == "13"
+    assert render_str("{% for x in ['a','b','c'] %}{{ loop.cycle('odd', 'even') }}:{{ x }} {% endfor %}", ctx)? == "odd:a even:b odd:c "
+    assert render_str("{% for x in [1,1,2,2,1] %}{% if loop.changed(x) %}{{ x }}{% endif %}{% endfor %}", ctx)? == "121"
+    assert render_str("{% for x in [10,20,30] %}[{{ loop.previtem }}<{{ x }}>{{ loop.nextitem }}]{% endfor %}", ctx)? == "[<10>20][10<20>30][20<30>]"
+
+    // Recursive loop
+    let tree = Value.from_json_str(
+        "{\"nodes\": [{\"name\": \"a\", \"children\": [{\"name\": \"a1\", \"children\": []}, {\"name\": \"a2\", \"children\": []}]}, {\"name\": \"b\", \"children\": []}]}"
+    )?
+    let rec_tpl = "{% for n in nodes recursive %}{{ loop.depth }}:{{ n.name }}{% if n.children %}({{ loop(n.children) }}){% endif %};{% endfor %}"
+    assert render_str(rec_tpl, tree)? == "1:a(2:a1;2:a2;);1:b;"
+}
+
+test "set inline block with filter namespace and scoping" {
+    let ctx = Value.from_json_str("{\"x\": \"outer\"}")?
+    assert render_str("{% set a, b = 1, 2 %}{{ a + b }}", ctx)? == "3"
+    assert render_str("{% set msg | upper | trim %}  hello {{ x }}  {% endset %}{{ msg }}", ctx)? == "HELLO OUTER"
+    assert render_str("{% with x = 'inner', y = x %}{{ x }}|{{ y }}{% endwith %}|{{ x }}", ctx)? == "inner|outer|outer"
+    assert render_str("{% filter upper | replace(' ', '_') %}hello world{% endfilter %}", ctx)? == "HELLO_WORLD"
+
+    // Namespace carries mutation across loop iterations
+    let ns_tpl = "{% set ns = namespace(total=0) %}{% for i in range(1, 5) %}{% set ns.total = ns.total + i %}{% endfor %}{{ ns.total }}"
+    assert render_str(ns_tpl, ctx)? == "10"
+
+    // `if` does NOT create a new scope (matches Jinja2 / MiniJinja)
+    assert render_str("{% if true %}{% set z = 99 %}{% endif %}{{ z }}", ctx)? == "99"
+}
+
+test "macros defaults kwargs closures recursion and call caller" {
+    let ctx = Value.empty_map()
+    let m1 = "{% set tag = 'p' %}{% macro wrap(text, cls='std') %}<{{ tag }} class=\"{{ cls }}\">{{ text }}</{{ tag }}>{% endmacro %}{{ wrap('hi') }}|{{ wrap(cls='hot', text='yo') }}"
+    assert render_str(m1, ctx)? == "<p class=\"std\">hi</p>|<p class=\"hot\">yo</p>"
+
+    // `call` block passing `caller` (both 0-arg and parameterized)
+    let m2 = "{% macro box(title) %}[{{ title }}:{{ caller() }}]{% endmacro %}{% call box('Note') %}Body{% endcall %}"
+    assert render_str(m2, ctx)? == "[Note:Body]"
+
+    let m3 = "{% macro list_items(xs) %}{% for x in xs %}{{ caller(x) }}{% endfor %}{% endmacro %}{% call(item) list_items([1, 2, 3]) %}<{{ item }}>{% endcall %}"
+    assert render_str(m3, ctx)? == "<1><2><3>"
+
+    // Recursive macro (factorial)
+    let m4 = "{% macro fact(n) %}{% if n <= 1 %}1{% else %}{{ n * (fact(n - 1)|int) }}{% endif %}{% endmacro %}{{ fact(5) }}"
+    assert render_str(m4, ctx)? == "120"
+}
+
+/// Stateless fixture loader proving `service TemplateLoader` runs at Tier 0 Pure without `std.Tape`.
+priv layer StaticFixtureLoader: TemplateLoader {
+    fn load(name: str) -> Option<str> fails { Error } {
+        if name == "base.html" {
+            .Some("<html><head><title>{% block title %}App{% endblock %}</title></head><body>{% block body %}{% endblock %}</body></html>")
+        } else if name == "header.html" {
+            .Some("<header>{{ brand }}</header>")
+        } else {
+            .None
+        }
+    }
+}
+
+test "template inheritance extends block super multi-level and MemLoader" (_seed: u64, mut _t: std.Tape) {
+    let store = MemStore.new()
+    store.add("simple_layout.txt", "<title>{% block title %}default title{% endblock %}</title>\n{% block body %}default body{% endblock %}")
+    store.add("simple2_layout.txt", "{% extends 'simple_layout.txt' %}\n{% block title %}({{ super() }}){% endblock %}")
+    store.add("child.txt", "{% extends 'simple2_layout.txt' %}\n{% block title %}[{{ super() }}]{% endblock %}\n{% block body %}{{ super()|upper }}{% endblock %}")
+    store.add("super_with_html.html", "{% block body %}\n  <p>Default Content</p>\n{% endblock %}")
+    store.add("block_super.html", "{% extends 'super_with_html.html' %}\n{% block body %}\n  <p>New Content</p>\n  {{ super() }}\n  {{ super()|upper }}\n{% endblock %}")
+    store.add("var_setting_layout.txt", "{% block test %}{% set var = 'from super' %}inside: {{ var }}{% endblock %}")
+    store.add("block_scope_super.txt", "{% extends 'var_setting_layout.txt' %}\n{% block test %}before: {% set var = 'from self' %}{{ var }}\n{{ super() }}\nafter: {{ var }}{% endblock %}")
+    store.add("var_referencing_layout.txt", "{% for item in [1, 2, 3] %}{% block item_block %}{{ item }}{% endblock %}{% endfor %}")
+    store.add("block_scope_extends.txt", "{% extends 'var_referencing_layout.txt' %}\n{% block item_block %}[{{ item }}]{% endblock %}")
+    store.add("req_base.txt", "{% block content required %}{% endblock %}")
+    store.add("req_missing.txt", "{% extends 'req_base.txt' %}")
+    store.add("req_ok.txt", "{% extends 'req_base.txt' %}{% block content %}FILLED{% endblock %}")
+
+    let env = Environment.new()
+    provide { MemLoader(store) } {
+        assert env.render("child.txt", Value.empty_map())? == "<title>[(default title)]</title>\nDEFAULT BODY"
+        let html_out = env.render("block_super.html", Value.empty_map())?
+        assert html_out == "\n  <p>New Content</p>\n  \n  <p>Default Content</p>\n\n  \n  <P>DEFAULT CONTENT</P>\n\n"
+        assert env.render("block_scope_super.txt", Value.from_json_str("{\"var\": \"foo\"}")?)? == "before: from self\ninside: from super\nafter: from self"
+        assert env.render("block_scope_extends.txt", Value.empty_map())? == "[1][2][3]"
+        assert env.render("req_ok.txt", Value.empty_map())? == "FILLED"
+
+        // Required block not overridden -> EvalBlock error
+        let req_err = try { let _ = env.render("req_missing.txt", Value.empty_map())?; ErrorKind.SyntaxError } catch { e => e.kind }
+        assert req_err == ErrorKind.EvalBlock
+
+        // `self.<block>()` call
+        assert env.render_str("{% block greet %}Hi{% endblock %} / {{ self.greet() }}", Value.empty_map())? == "Hi / Hi"
+
+        // super() outside block -> EvalBlock error
+        let sup_err = try { let _ = env.render_str("{{ super() }}", Value.empty_map())?; ErrorKind.SyntaxError } catch { e => e.kind }
+        assert sup_err == ErrorKind.EvalBlock
+    }
+}
+
+test "include ignore missing fallback list and import from_import" (_seed: u64, mut _t: std.Tape) {
+    let store = MemStore.new()
+    store.add("partial.txt", "Hi {{ name }}!")
+    store.add("macros.txt", "{% set _secret = 'no' %}{% set prefix = '>>>' %}{% macro shout(s) %}{{ prefix }}{{ s|upper }}{% endmacro %}")
+    let env = Environment.new()
+    let ctx = Value.from_json_str("{\"name\": \"Leo\"}")?
+
+    provide { MemLoader(store) } {
+        assert env.render_str("{% include 'partial.txt' %}", ctx)? == "Hi Leo!"
+        assert env.render_str("[{% include 'missing.txt' ignore missing %}]", ctx)? == "[]"
+        assert env.render_str("{% include ['nope.txt', 'partial.txt'] %}", ctx)? == "Hi Leo!"
+        assert env.render_str("{% import 'macros.txt' as m %}{{ m.shout('ok') }}|{{ m.prefix }}|{{ m._secret is undefined }}", ctx)? == ">>>OK|>>>|True"
+        assert env.render_str("{% from 'macros.txt' import shout as yell %}{{ yell('hey') }}", ctx)? == ">>>HEY"
+
+        let miss = try { let _ = env.render_str("{% include 'missing.txt' %}", ctx)?; ErrorKind.SyntaxError } catch { e => e.kind }
+        assert miss == ErrorKind.TemplateNotFound
+    }
+}
+
+test "autoescape html json none and autoescape block" {
+    let env = Environment.new()
+    let ctx = Value.from_json_str("{\"unsafe\": \"<foo>\", \"s\": \"foo\\\"bar'baz\", \"arr\": [true, \"<x>\", null]}")?
+
+    provide { TemplateLoader.Empty } {
+        let html_tpl = "{{ unsafe }}\n{% autoescape true %}{{ unsafe }}{% endautoescape %}\n{% autoescape false %}{{ unsafe }}{% endautoescape %}\n{% autoescape 'html' %}{{ unsafe }}{% endautoescape %}\n{% autoescape 'none' %}{{ unsafe }}{% endautoescape %}"
+        assert env.render_named_str("page.html", html_tpl, ctx)? == "&lt;foo&gt;\n&lt;foo&gt;\n<foo>\n&lt;foo&gt;\n<foo>"
+        assert env.render_named_str("page.txt", html_tpl, ctx)? == "<foo>\n&lt;foo&gt;\n<foo>\n&lt;foo&gt;\n<foo>"
+        assert env.render_named_str("page.html.j2", "{{ unsafe }}", ctx)? == "&lt;foo&gt;"
+
+        // JSON auto-escape (.js / .json)
+        assert env.render_named_str("data.js", "{{ s }}", ctx)? == "\"foo\\\"bar'baz\""
+        assert env.render_named_str("data.json", "{{ arr }}", ctx)? == "[true,\"<x>\",null]"
+    }
+}
+
+test "undefined behavior lenient chainable semistrict strict" {
+    let ctx = Value.from_json_str("{\"m\": {}}")?
+
+    // Lenient (default)
+    let len_env = Environment.new()
+    provide { TemplateLoader.Empty } {
+        assert len_env.render_str("<{{ missing }}>", ctx)? == "<>"
+        assert len_env.render_str("<{% for x in missing %}!{% endfor %}>", ctx)? == "<>"
+        assert len_env.render_str("{{ not missing }}|{{ missing is undefined }}", ctx)? == "True|True"
+        let e1 = try { let _ = len_env.render_str("{{ missing.sub }}", ctx)?; ErrorKind.SyntaxError } catch { e => e.kind }
+        assert e1 == ErrorKind.UndefinedError
+    }
+
+    // Chainable
+    let ch_env = Environment.new()
+    ch_env.set_undefined_behavior(.Chainable)
+    provide { TemplateLoader.Empty } {
+        assert ch_env.render_str("<{{ missing.a.b.c }}>", ctx)? == "<>"
+        assert ch_env.render_str("{{ missing.a.b is undefined }}", ctx)? == "True"
+    }
+
+    // SemiStrict
+    let ss_env = Environment.new()
+    ss_env.set_undefined_behavior(.SemiStrict)
+    provide { TemplateLoader.Empty } {
+        assert ss_env.render_str("<{% if missing %}!{% endif %}>", ctx)? == "<>"
+        assert ss_env.render_str("{{ not missing }}", ctx)? == "True"
+        assert ss_env.render_str("<{{ 42 if false }}>", ctx)? == "<>"
+        let e2 = try { let _ = ss_env.render_str("{{ missing }}", ctx)?; ErrorKind.SyntaxError } catch { e => e.kind }
+        assert e2 == ErrorKind.UndefinedError
+        let e3 = try { let _ = ss_env.render_str("{% for x in missing %}{% endfor %}", ctx)?; ErrorKind.SyntaxError } catch { e => e.kind }
+        assert e3 == ErrorKind.UndefinedError
+    }
+
+    // Strict
+    let st_env = Environment.new()
+    st_env.set_undefined_behavior(.Strict)
+    provide { TemplateLoader.Empty } {
+        assert st_env.render_str("{{ missing is undefined }}|{{ m.k is undefined }}", ctx)? == "True|True"
+        assert st_env.render_str("{{ missing|default('ok') }}", ctx)? == "ok"
+        let e4 = try { let _ = st_env.render_str("{% if missing %}x{% endif %}", ctx)?; ErrorKind.SyntaxError } catch { e => e.kind }
+        assert e4 == ErrorKind.UndefinedError
+        let e5 = try { let _ = st_env.render_str("{{ missing }}", ctx)?; ErrorKind.SyntaxError } catch { e => e.kind }
+        assert e5 == ErrorKind.UndefinedError
+    }
+}
+
+test "recursion depth limits block infinite extends include and macros" (_seed: u64, mut _t: std.Tape) {
+    let store = MemStore.new()
+    store.add("self-extends.txt", "{% extends 'self-extends.txt' %}{% block a %}{% endblock %}")
+    store.add("self-include.txt", "{% include 'self-include.txt' %}")
+
+    let env = Environment.new()
+    env.set_max_depth(16u64)
+
+    provide { MemLoader(store) } {
+        let e1 = try { let _ = env.render("self-extends.txt", Value.empty_map())?; ErrorKind.SyntaxError } catch { e => e.kind }
+        assert e1 == ErrorKind.RecursionLimit
+
+        let e2 = try { let _ = env.render("self-include.txt", Value.empty_map())?; ErrorKind.SyntaxError } catch { e => e.kind }
+        assert e2 == ErrorKind.RecursionLimit
+
+        let e3 = try {
+            let _ = env.render_str("{% macro inf() %}{{ inf() }}{% endmacro %}{{ inf() }}", Value.empty_map())?
+            ErrorKind.SyntaxError
+        } catch { e => e.kind }
+        assert e3 == ErrorKind.RecursionLimit
+    }
+}
+
+test "real llm chat templates chatml and llama3 style" {
+    let chatml = "{%- set ns = namespace(has_sys=false) -%}\n{%- for msg in messages -%}\n{%- if msg.role == 'system' %}{% set ns.has_sys = true %}{% endif -%}\n{%- endfor -%}\n{%- if not ns.has_sys -%}<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n{% endif -%}\n{%- for msg in messages -%}\n<|im_start|>{{ msg.role }}\n{{ msg.content|trim }}<|im_end|>\n{% endfor -%}\n{%- if add_generation_prompt -%}<|im_start|>assistant\n{% endif -%}"
+
+    let ctx = Value.from_json_str(
+        "{\"messages\": [{\"role\": \"user\", \"content\": \"  Explain Blood language  \"}, {\"role\": \"assistant\", \"content\": \"Pure & safe.\"}, {\"role\": \"user\", \"content\": \"More!\"}], \"add_generation_prompt\": true}"
+    )?
+    let out = render_str(chatml, ctx)?
+    let want = "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nExplain Blood language<|im_end|>\n<|im_start|>assistant\nPure & safe.<|im_end|>\n<|im_start|>user\nMore!<|im_end|>\n<|im_start|>assistant\n"
+    assert out == want
+
+    // LLM template with pycompat_methods enabled (.strip(), .get(), tools JSON)
+    let env = Environment.new()
+    env.set_pycompat_methods(true)
+    let py_chat = "{%- if tools %}[TOOLS:{{ tools|tojson }}]\n{% endif -%}{%- for m in messages -%}[{{ m.get('role', 'user')|upper }}]{{ m.content.strip() }}\n{% endfor -%}"
+    let ctx2 = Value.from_json_str(
+        "{\"tools\": [{\"name\": \"search\"}], \"messages\": [{\"role\": \"user\", \"content\": \"  hi  \"}]}"
+    )?
+    let out2 = provide { TemplateLoader.Empty } { env.render_str(py_chat, ctx2)? }
+    assert out2 == "[TOOLS:[{\"name\": \"search\"}]]\n[USER]hi\n"
+}
+
+test "stateless TemplateLoader layer and Environment registered templates stay Tier 0 Pure" {
+    let env = Environment.new()
+    let ctx = Value.from_json_str("{\"brand\": \"Blood & Co\", \"user\": \"<b>Ada</b>\"}")?
+    provide { StaticFixtureLoader } {
+        let tpl = "{% extends 'base.html' %}{% block title %}{{ super() }} - Home{% endblock %}{% block body %}{% include 'header.html' %}<p>{{ user }}</p>{% endblock %}"
+        let out = env.render_named_str("home.html", tpl, ctx)?
+        assert out == "<html><head><title>App - Home</title></head><body><header>Blood &amp; Co</header><p>&lt;b&gt;Ada&lt;&#x2f;b&gt;</p></body></html>"
+    }
+
+    // Registered templates in Environment work with TemplateLoader.Empty (also Pure)
+    env.add_template("layout.txt", "[{% block main %}BASE{% endblock %}]")?
+    env.add_template("part.txt", "({{ user }})")?
+    env.add_template("page.txt", "{% extends 'layout.txt' %}{% block main %}{% include 'part.txt' %}{% endblock %}")?
+    assert env.has_template("layout.txt")
+    assert env.has_template("page.txt")
+    provide { TemplateLoader.Empty } {
+        assert env.render("page.txt", ctx)? == "[(<b>Ada</b>)]"
+    }
+    assert env.remove_template("part.txt")
+    assert !env.has_template("part.txt")
+}
+
+test "Template compile render_standalone name auto_escape and MemStore CRUD" {
+    let tmpl = parse("greet.html", "Hello {{ who }}!")?
+    assert tmpl.name() == "greet.html"
+    assert tmpl.auto_escape() == AutoEscape.Html
+    let ctx = Value.from_json_str("{\"who\": \"<em>World</em>\"}")?
+    assert tmpl.render_standalone(ctx)? == "Hello &lt;em&gt;World&lt;&#x2f;em&gt;!"
+
+    let store = MemStore.new()
+    assert store.len() == 0
+    store.add("a.txt", "alpha")
+    store.add("b.txt", "beta")
+    assert store.len() == 2
+    assert store.contains("a.txt")
+    assert store.get_view("a.txt") == .Some("alpha")
+    assert store.remove("a.txt") == .Some("alpha")
+    assert !store.contains("a.txt")
+    assert store.len() == 1
+    assert store.remove("missing.txt") is .None
+}
+
+test "do statement dict range debug and splats in calls and macros" {
+    let ctx = Value.empty_map()
+    // `do` evaluates expression without producing output
+    assert render_str("{% set ns = namespace(v=1) %}{% do ns.v + 1 %}ok", ctx)? == "ok"
+    // `dict(...)` constructor and kwargs
+    assert render_str("{{ dict(a=1, b=2)|tojson }}", ctx)? == "{\"a\": 1, \"b\": 2}"
+    // `range(...)` 1, 2, 3 args and negative step
+    assert render_str("{{ range(4)|list }}|{{ range(2, 5)|list }}|{{ range(5, 0, -2)|list }}", ctx)? == "[0, 1, 2, 3]|[2, 3, 4]|[5, 3, 1]"
+    // `debug()` renders current scope info without failing
+    let dbg_out = render_str("{% set answer = 42 %}{{ debug() }}", ctx)?
+    assert dbg_out.contains("answer") && dbg_out.contains("42")
+    // Positional `*args` and `**kwargs` splats into macros
+    let splat_tpl = "{% macro show(a, b, c=0) %}{{ a }}-{{ b }}-{{ c }}{% endmacro %}{% set args = [1, 2] %}{% set kw = {'c': 9} %}{{ show(*args, **kw) }}"
+    assert render_str(splat_tpl, ctx)? == "1-2-9"
+}
+
+test "typed errors formatting and edge-case validations" {
+    let env = Environment.new()
+    let ctx = Value.empty_map()
+
+    // Syntax error carries filename and line number in `Show`
+    let syn = try {
+        let _ = env.compile("broken.html", "line1\n{{ 1 + }}")?
+        Error { kind: .TemplateNotFound, detail: "", name: .None, line: .None, span: .None }
+    } catch { e => e }
+    assert syn.kind == ErrorKind.SyntaxError
+    assert syn.name == .Some("broken.html")
+    assert syn.line == .Some(2u32)
+    let formatted = "$syn"
+    assert formatted.contains("syntax error") && formatted.contains("broken.html:2")
+
+    // Unknown filter & unknown test
+    let uf = try { let _ = render_str("{{ 1|no_such_filter }}", ctx)?; ErrorKind.SyntaxError } catch { e => e.kind }
+    assert uf == ErrorKind.UnknownFilter
+    let ut = try { let _ = render_str("{{ 1 is no_such_test }}", ctx)?; ErrorKind.SyntaxError } catch { e => e.kind }
+    assert ut == ErrorKind.UnknownTest
+
+    // Duplicate block
+    let dup_blk = try {
+        let _ = parse("t.txt", "{% block a %}1{% endblock %}{% block a %}2{% endblock %}")?
+        ErrorKind.TemplateNotFound
+    } catch { e => e.kind }
+    assert dup_blk == ErrorKind.SyntaxError
+
+    // Loop iteration cap prevents DoS
+    env.set_max_loop_iterations(10u64)
+    provide { TemplateLoader.Empty } {
+        let loop_err = try {
+            let _ = env.render_str("{% for i in range(100) %}{{ i }}{% endfor %}", ctx)?
+            ErrorKind.SyntaxError
+        } catch { e => e.kind }
+        assert loop_err == ErrorKind.InvalidOperation
+    }
+
+    // Invalid delimiter validation
+    let bad_syn = SyntaxConfig { block_start: "", ..SyntaxConfig.default() }
+    let delim_err = try { SyntaxConfig.validate(bad_syn)?; ErrorKind.SyntaxError } catch { e => e.kind }
+    assert delim_err == ErrorKind.InvalidDelimiter
+
+    // `range` step=0 error
+    let step_err = try { let _ = render_str("{{ range(0, 5, 0) }}", ctx)?; ErrorKind.SyntaxError } catch { e => e.kind }
+    assert step_err == ErrorKind.InvalidOperation
+}
+
+test "MemLoader randomized lookup and rendering property" (_seed: u64, mut t: std.Tape) {
+    let store = MemStore.new()
+    let variants: Vec<(str, str)> = [("alpha", "ALPHA"), ("beta", "BETA"), ("gamma", "GAMMA"), ("delta", "DELTA")]
+    let idx: u64 = t.pick(variants.len())
+    let (chosen, expected): (str, str) = variants[idx]
+    store.add("base.html", "<div>{% block c %}empty{% endblock %}</div>")
+    store.add("child.html", "{% extends 'base.html' %}{% block c %}{{ val|upper }}{% endblock %}")
+    let env = Environment.new()
+    let b = Value.map()
+    b.set_str("val", chosen)
+    let ctx = b.finish()
+    provide { MemLoader(store) } {
+        let out = env.render("child.html", ctx)?
+        assert out == "<div>${expected}</div>"
+    }
+}

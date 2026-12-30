@@ -1,0 +1,659 @@
+/// Rich Jinja2 runtime `Value` model, JSON conversion, truthiness, ordering, and arithmetic.
+namespace minijinja
+
+/// Single key-value pair inside `Value.Map`, preserving insertion order.
+pub struct MapEntry {
+    pub key: str
+    pub value: Value
+}
+
+/// Dynamic template value matching MiniJinja / Jinja2 semantics.
+pub enum Value {
+    Undefined
+    None
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(str)
+    SafeStr(str)
+    Seq(Vec<Value>)
+    Map(Vec<MapEntry>)
+    /// Internal handle referencing a mutable `namespace(...)` object in the active evaluator.
+    Namespace(u64)
+    /// Internal handle referencing a defined macro/callable in the active evaluator.
+    Macro(u64)
+    /// Internal silent undefined produced by a false `a if cond` without `else`.
+    SilentUndefined
+}
+
+/// Kind discriminant for `Value`.
+@derive(Copy, Eq, Show)
+pub enum ValueKind {
+    Undefined
+    None
+    Bool
+    Number
+    String
+    Seq
+    Map
+    Plain
+}
+
+/// Return the kind of `v`.
+pub fn Value.kind(v: Value) -> ValueKind {
+    match v {
+        .Undefined | .SilentUndefined => .Undefined,
+        .None => .None,
+        .Bool(_) => .Bool,
+        .Int(_) | .Float(_) => .Number,
+        .Str(_) | .SafeStr(_) => .String,
+        .Seq(_) => .Seq,
+        .Map(_) | .Namespace(_) => .Map,
+        .Macro(_) => .Plain,
+    }
+}
+
+/// Human-readable kind name matching MiniJinja error messages.
+pub fn ValueKind.name(k: ValueKind) -> str {
+    match k {
+        .Undefined => "undefined",
+        .None => "none",
+        .Bool => "bool",
+        .Number => "number",
+        .String => "string",
+        .Seq => "sequence",
+        .Map => "map",
+        .Plain => "plain object",
+    }
+}
+
+// ============================================================================
+// Constructors & Predicates
+// ============================================================================
+
+/// Construct `Value.Undefined`.
+pub fn Value.undefined() -> Value { .Undefined }
+
+/// Construct `Value.None`.
+pub fn Value.none() -> Value { .None }
+
+/// Construct `Value.Bool`.
+pub fn Value.from_bool(b: bool) -> Value { .Bool(b) }
+
+/// Construct `Value.Int`.
+pub fn Value.from_i64(n: i64) -> Value { .Int(n) }
+
+/// Construct `Value.Float`.
+pub fn Value.from_f64(x: f64) -> Value { .Float(x) }
+
+/// Construct `Value.Str`.
+pub fn Value.from_str(s: str) -> Value { .Str(s.clone()) }
+
+/// Construct `Value.SafeStr` (bypasses auto-escaping).
+pub fn Value.from_safe_str(s: str) -> Value { .SafeStr(s.clone()) }
+
+/// Construct `Value.Seq` by moving a vector of values.
+pub fn Value.from_seq(move items: Vec<Value>) -> Value { .Seq(move items) }
+
+/// Construct an empty `Value.Map`.
+pub fn Value.empty_map() -> Value { .Map([]) }
+
+/// Construct a `Value.Map` from owned entries.
+pub fn Value.from_entries(move entries: Vec<MapEntry>) -> Value { .Map(move entries) }
+
+/// Builder helper for constructing `Value.Map` ergonomically.
+pub struct MapBuilder {
+    priv entries: Vec<MapEntry>
+}
+
+/// Create a new `MapBuilder`.
+pub fn Value.map() -> MapBuilder {
+    MapBuilder { entries: [] }
+}
+
+/// Insert or overwrite `key` with `val` in `b`.
+pub fn MapBuilder.set(mut b: MapBuilder, key: str, move val: Value) {
+    for i in 0..b.entries.len() {
+        if b.entries[i].key == key {
+            b.entries[i].value = move val
+            return
+        }
+    }
+    b.entries.push(MapEntry { key: key.clone(), value: move val })
+}
+
+/// Insert a string field into `b`.
+pub fn MapBuilder.set_str(mut b: MapBuilder, key: str, val: str) {
+    b.set(key, .Str(val.clone()))
+}
+
+/// Insert an integer field into `b`.
+pub fn MapBuilder.set_i64(mut b: MapBuilder, key: str, val: i64) {
+    b.set(key, .Int(val))
+}
+
+/// Insert a float field into `b`.
+pub fn MapBuilder.set_f64(mut b: MapBuilder, key: str, val: f64) {
+    b.set(key, .Float(val))
+}
+
+/// Insert a boolean field into `b`.
+pub fn MapBuilder.set_bool(mut b: MapBuilder, key: str, val: bool) {
+    b.set(key, .Bool(val))
+}
+
+/// Finalize `b` into a `Value.Map`.
+pub fn MapBuilder.finish(move b: MapBuilder) -> Value {
+    .Map(move b.entries)
+}
+
+pub fn Value.is_undefined(v: Value) -> bool {
+    v is .Undefined | .SilentUndefined
+}
+
+pub fn Value.is_silent_undefined(v: Value) -> bool {
+    v is .SilentUndefined
+}
+
+pub fn Value.is_none(v: Value) -> bool {
+    v is .None
+}
+
+pub fn Value.is_bool(v: Value) -> bool {
+    v is .Bool(_)
+}
+
+pub fn Value.is_int(v: Value) -> bool {
+    v is .Int(_)
+}
+
+pub fn Value.is_float(v: Value) -> bool {
+    v is .Float(_)
+}
+
+pub fn Value.is_number(v: Value) -> bool {
+    v is .Int(_) | .Float(_) | .Bool(_)
+}
+
+pub fn Value.is_str(v: Value) -> bool {
+    v is .Str(_) | .SafeStr(_)
+}
+
+pub fn Value.is_safe(v: Value) -> bool {
+    v is .SafeStr(_)
+}
+
+pub fn Value.is_seq(v: Value) -> bool {
+    v is .Seq(_)
+}
+
+pub fn Value.is_map(v: Value) -> bool {
+    v is .Map(_) | .Namespace(_)
+}
+
+/// Borrow the underlying string if `v` is `Str` or `SafeStr`.
+pub fn Value.as_str_view(v: Value) -> Option<view str> {
+    match v {
+        .Str(s) => .Some(s),
+        .SafeStr(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+/// Extract an owned string copy if `v` is `Str` or `SafeStr`.
+pub fn Value.as_str(v: Value) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        .SafeStr(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// Extract an `i64` if `v` is `Int`.
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+/// Extract an `f64` if `v` is `Float`, `Int`, or `Bool`.
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Float(x) => .Some(x),
+        .Int(n) => .Some(n.to_f64()),
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 }),
+        _ => .None,
+    }
+}
+
+/// Extract a `bool` if `v` is `Bool`.
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+/// Jinja2 truthiness semantics.
+pub fn Value.is_true(v: Value) -> bool {
+    match v {
+        .Undefined | .SilentUndefined | .None => false,
+        .Bool(b) => b,
+        .Int(n) => n != 0,
+        .Float(x) => x != 0.0,
+        .Str(s) | .SafeStr(s) => !s.is_empty(),
+        .Seq(xs) => !xs.is_empty(),
+        .Map(entries) => !entries.is_empty(),
+        .Namespace(_) | .Macro(_) => true,
+    }
+}
+
+/// Look up a key in a `Value.Map`, returning a borrowed view.
+pub fn Value.get_view(v: Value, key: str) -> Option<view Value> {
+    match v {
+        .Map(entries) => {
+            for i in 0..entries.len() {
+                if entries[i].key == key {
+                    return .Some(entries[i].value)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Look up an element in a `Value.Seq`, returning a borrowed view.
+pub fn Value.at_view(v: Value, idx: u64) -> Option<view Value> {
+    match v {
+        .Seq(items) => {
+            if idx < items.len() {
+                .Some(items[idx])
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Length of a string (in Unicode chars), sequence, or map.
+pub fn Value.len(v: Value) -> Option<u64> {
+    match v {
+        .Str(s) | .SafeStr(s) => .Some(std.text.char_count(s)),
+        .Seq(items) => .Some(items.len()),
+        .Map(entries) => .Some(entries.len()),
+        _ => .None,
+    }
+}
+
+// ============================================================================
+// Equality and Ordering (Jinja2 / Python semantics)
+// ============================================================================
+
+priv fn val_kind_rank(v: Value) -> u8 {
+    match v {
+        .Undefined | .SilentUndefined => 0,
+        .None => 1,
+        .Bool(_) | .Int(_) | .Float(_) => 2,
+        .Str(_) | .SafeStr(_) => 3,
+        .Seq(_) => 4,
+        .Map(_) | .Namespace(_) => 5,
+        .Macro(_) => 6,
+    }
+}
+
+priv fn cmp_f64(a: f64, b: f64) -> Ordering {
+    if a < b { .Less }
+    else if a > b { .Greater }
+    else if a == b { .Equal }
+    else if std.f64.is_nan(a) && std.f64.is_nan(b) { .Equal }
+    else if std.f64.is_nan(a) { .Greater }
+    else { .Less }
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n: u64 = std.num.min<u64>(ab.len(), bb.len())
+    for i in 0..n {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+    }
+    if ab.len() < bb.len() { .Less }
+    else if ab.len() > bb.len() { .Greater }
+    else { .Equal }
+}
+
+/// Compare two `Value`s using MiniJinja / Jinja2 equality rules.
+pub fn val_eq(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Undefined | .SilentUndefined, .Undefined | .SilentUndefined) => true,
+        (.None, .None) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Float(x), .Float(y)) => x == y,
+        (.Bool(x), .Int(y)) => (if x { 1i64 } else { 0i64 }) == y,
+        (.Int(x), .Bool(y)) => x == (if y { 1i64 } else { 0i64 }),
+        (.Bool(x), .Float(y)) => (if x { 1.0f64 } else { 0.0f64 }) == y,
+        (.Float(x), .Bool(y)) => x == (if y { 1.0f64 } else { 0.0f64 }),
+        (.Int(x), .Float(y)) => x.to_f64() == y,
+        (.Float(x), .Int(y)) => x == y.to_f64(),
+        (.Str(x) | .SafeStr(x), .Str(y) | .SafeStr(y)) => x == y,
+        (.Seq(xs), .Seq(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !val_eq(xs[i], ys[i]) { return false }
+            }
+            true
+        },
+        (.Map(xm), .Map(ym)) => {
+            if xm.len() != ym.len() { return false }
+            for i in 0..xm.len() {
+                let k = xm[i].key
+                let found: bool = for j in 0..ym.len() {
+                    if ym[j].key == k {
+                        if !val_eq(xm[i].value, ym[j].value) { return false }
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found { return false }
+            }
+            true
+        },
+        (.Namespace(x), .Namespace(y)) => x == y,
+        (.Macro(x), .Macro(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Compare two `Value`s with MiniJinja total ordering.
+pub fn val_cmp(a: Value, b: Value) -> Ordering {
+    let ra: u8 = val_kind_rank(a)
+    let rb: u8 = val_kind_rank(b)
+    if ra != rb {
+        return if ra < rb { .Less } else { .Greater }
+    }
+    match (a, b) {
+        (.Undefined | .SilentUndefined, .Undefined | .SilentUndefined) => .Equal,
+        (.None, .None) => .Equal,
+        (.Bool(x), .Bool(y)) => cmp_i64(if x { 1 } else { 0 }, if y { 1 } else { 0 }),
+        (.Int(x), .Int(y)) => cmp_i64(x, y),
+        (.Bool(x), .Int(y)) => cmp_i64(if x { 1 } else { 0 }, y),
+        (.Int(x), .Bool(y)) => cmp_i64(x, if y { 1 } else { 0 }),
+        (.Float(x), .Float(y)) => cmp_f64(x, y),
+        (.Int(x), .Float(y)) => cmp_f64(x.to_f64(), y),
+        (.Float(x), .Int(y)) => cmp_f64(x, y.to_f64()),
+        (.Bool(x), .Float(y)) => cmp_f64(if x { 1.0f64 } else { 0.0f64 }, y),
+        (.Float(x), .Bool(y)) => cmp_f64(x, if y { 1.0f64 } else { 0.0f64 }),
+        (.Str(x) | .SafeStr(x), .Str(y) | .SafeStr(y)) => cmp_str(x, y),
+        (.Seq(xs), .Seq(ys)) => {
+            let n: u64 = std.num.min<u64>(xs.len(), ys.len())
+            for i in 0..n {
+                let c = val_cmp(xs[i], ys[i])
+                if c is .Less | .Greater { return c }
+            }
+            if xs.len() < ys.len() { .Less }
+            else if xs.len() > ys.len() { .Greater }
+            else { .Equal }
+        },
+        (.Map(xm), .Map(ym)) => {
+            let n: u64 = std.num.min<u64>(xm.len(), ym.len())
+            for i in 0..n {
+                let kc = cmp_str(xm[i].key, ym[i].key)
+                if kc is .Less | .Greater { return kc }
+                let vc = val_cmp(xm[i].value, ym[i].value)
+                if vc is .Less | .Greater { return vc }
+            }
+            if xm.len() < ym.len() { .Less }
+            else if xm.len() > ym.len() { .Greater }
+            else { .Equal }
+        },
+        (.Namespace(x), .Namespace(y)) => {
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        },
+        (.Macro(x), .Macro(y)) => {
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        },
+        _ => .Equal,
+    }
+}
+
+impl std.Eq for MapEntry {
+    fn eq(a: MapEntry, b: MapEntry) -> bool {
+        a.key == b.key && val_eq(a.value, b.value)
+    }
+}
+
+impl std.Eq for Value {
+    fn eq(a: Value, b: Value) -> bool {
+        val_eq(a, b)
+    }
+}
+
+// ============================================================================
+// Display & Python-style Repr Formatting
+// ============================================================================
+
+/// Format an `f64` using MiniJinja / Python rules (always includes `.0` for whole floats).
+priv fn push_jinja_f64(mut out: str, x: f64) {
+    if std.f64.is_nan(x) {
+        out.push("NaN")
+        return
+    }
+    if std.f64.is_infinite(x) {
+        if x < 0.0 { out.push("-inf") } else { out.push("inf") }
+        return
+    }
+    let tmp: str = ""
+    std.text.push_f64_shortest(mut tmp, x)
+    out.push(tmp)
+    if !tmp.contains(".") && !tmp.contains("e") && !tmp.contains("E") {
+        out.push(".0")
+    }
+}
+
+priv fn push_repr_str(mut out: str, s: str) {
+    let has_single: bool = s.contains("'")
+    let has_double: bool = s.contains("\"")
+    let quote: u8 = if has_single && !has_double { '"' } else { '\'' }
+    out.push_byte(quote)
+    let bs: [u8] = s
+    let i: u64 = 0
+    while i < bs.len() {
+        let b: u8 = bs[i]
+        if b == '\\' {
+            out.push("\\\\")
+            i += 1
+        } else if b == quote {
+            out.push_byte('\\')
+            out.push_byte(quote)
+            i += 1
+        } else if b == '\n' {
+            out.push("\\n")
+            i += 1
+        } else if b == '\r' {
+            out.push("\\r")
+            i += 1
+        } else if b == '\t' {
+            out.push("\\t")
+            i += 1
+        } else if b < 128 {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let dec = std.text.decode_char(s, i)
+            out.push_char(dec.c)
+            i += dec.len
+        }
+    }
+    out.push_byte(quote)
+}
+
+/// Append the Python/Jinja2 `repr` representation of `v` into `out` (used inside sequences/maps).
+priv fn push_value_repr(mut out: str, v: Value) {
+    match v {
+        .Undefined | .SilentUndefined => out.push("undefined"),
+        .None => out.push("None"),
+        .Bool(b) => out.push(if b { "True" } else { "False" }),
+        .Int(n) => std.text.push_i64(mut out, n),
+        .Float(x) => push_jinja_f64(mut out, x),
+        .Str(s) | .SafeStr(s) => push_repr_str(mut out, s),
+        .Seq(items) => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                push_value_repr(mut out, items[i])
+            }
+            out.push("]")
+        },
+        .Map(entries) => {
+            out.push("{")
+            for i in 0..entries.len() {
+                if i > 0 { out.push(", ") }
+                push_repr_str(mut out, entries[i].key)
+                out.push(": ")
+                push_value_repr(mut out, entries[i].value)
+            }
+            out.push("}")
+        },
+        .Namespace(_) => out.push("<namespace>"),
+        .Macro(_) => out.push("<macro>"),
+    }
+}
+
+/// Append the Jinja2 rendered text of `v` into `out` (without auto-escaping).
+pub fn push_value_display(mut out: str, v: Value) {
+    match v {
+        .Undefined | .SilentUndefined => {},
+        .None => out.push("None"),
+        .Bool(b) => out.push(if b { "True" } else { "False" }),
+        .Int(n) => std.text.push_i64(mut out, n),
+        .Float(x) => push_jinja_f64(mut out, x),
+        .Str(s) | .SafeStr(s) => out.push(s),
+        .Seq(items) => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                push_value_repr(mut out, items[i])
+            }
+            out.push("]")
+        },
+        .Map(entries) => {
+            out.push("{")
+            for i in 0..entries.len() {
+                if i > 0 { out.push(", ") }
+                push_repr_str(mut out, entries[i].key)
+                out.push(": ")
+                push_value_repr(mut out, entries[i].value)
+            }
+            out.push("}")
+        },
+        .Namespace(_) => out.push("<namespace>"),
+        .Macro(_) => out.push("<macro>"),
+    }
+}
+
+/// Render `v` to a string using Jinja2 display rules (without escaping).
+pub fn Value.to_display_str(v: Value) -> str {
+    let out: str = ""
+    push_value_display(mut out, v)
+    out
+}
+
+/// Render `v` to its Python/Jinja2 debug/repr string.
+pub fn Value.to_repr_str(v: Value) -> str {
+    let out: str = ""
+    push_value_repr(mut out, v)
+    out
+}
+
+impl std.Show for Value {
+    fn show(v: Self, mut s: str) {
+        push_value_display(mut s, v)
+    }
+}
+
+// ============================================================================
+// JSON Conversion (`std.json.Value` <-> `minijinja.Value`)
+// ============================================================================
+
+/// Convert a `std.json.Value` into a `minijinja.Value`.
+pub fn Value.from_json(jv: std.json.Value) -> Value {
+    match jv {
+        .Null => .None,
+        .Bool { value } => .Bool(value),
+        .Number { value } => {
+            if jv.as_i64() is .Some(n) {
+                .Int(n)
+            } else if jv.as_f64() is .Some(x) {
+                .Float(x)
+            } else {
+                .Str(value.text.clone())
+            }
+        },
+        .Str { value } => .Str(value.clone()),
+        .List { items } => {
+            let out: Vec<Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                if jv.at_view(i) is .Some(elem) {
+                    out.push(Value.from_json(elem))
+                }
+            }
+            .Seq(move out)
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let entries: Vec<MapEntry> = Vec.with_capacity(n)
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                let v: Value = Value.from_json(values.get(i))
+                // Last-key-wins matching `std.json.Value`
+                let replaced: bool = for j in 0..entries.len() {
+                    if entries[j].key == k {
+                        entries[j].value = v.clone()
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !replaced {
+                    entries.push(MapEntry { key: move k, value: move v })
+                }
+            }
+            .Map(move entries)
+        },
+    }
+}
+
+/// Parse a JSON string directly into a `minijinja.Value`.
+pub fn Value.from_json_str(text: str) -> Value fails { Error } {
+    let jv: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        e => fail make_error(.BadSerialization, "invalid JSON: ${e.format()}")
+    }
+    Value.from_json(jv)
+}
+
+/// Convert a `minijinja.Value` into a `std.json.Value`.
+pub fn Value.to_json(v: Value) -> std.json.Value fails { Error } {
+    let text = json_encode_value(v, .Compact, false)?
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        e => fail make_error(.BadSerialization, "JSON conversion failed: ${e.format()}")
+    }
+}
+
+/// Serialize a `minijinja.Value` to compact JSON text.
+pub fn Value.to_json_str(v: Value) -> str fails { Error } {
+    json_encode_value(v, .Compact, false)?
+}

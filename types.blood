@@ -1,0 +1,301 @@
+/// Core types, errors, configuration, and `TemplateLoader` service for `minijinja`.
+namespace minijinja
+
+/// Source location span inside a template or standalone expression.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start_line: u32 = 1
+    pub start_col: u32 = 0
+    pub start_offset: u64 = 0
+    pub end_line: u32 = 1
+    pub end_col: u32 = 0
+    pub end_offset: u64 = 0
+}
+
+/// Category of error produced while lexing, parsing, or evaluating a template.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    NonPrimitive
+    NonKey
+    InvalidOperation
+    SyntaxError
+    TemplateNotFound
+    TooManyArguments
+    MissingArgument
+    UnknownFilter
+    UnknownTest
+    UnknownFunction
+    UnknownMethod
+    BadEscape
+    UndefinedError
+    BadSerialization
+    BadInclude
+    EvalBlock
+    CannotUnpack
+    InvalidDelimiter
+    UnknownBlock
+    RecursionLimit
+}
+
+/// Human-readable description of an `ErrorKind`.
+pub fn ErrorKind.description(kind: ErrorKind) -> str {
+    match kind {
+        .NonPrimitive => "not a primitive",
+        .NonKey => "not a key type",
+        .InvalidOperation => "invalid operation",
+        .SyntaxError => "syntax error",
+        .TemplateNotFound => "template not found",
+        .TooManyArguments => "too many arguments",
+        .MissingArgument => "missing argument",
+        .UnknownFilter => "unknown filter",
+        .UnknownTest => "unknown test",
+        .UnknownFunction => "unknown function",
+        .UnknownMethod => "unknown method",
+        .BadEscape => "bad string escape",
+        .UndefinedError => "undefined value",
+        .BadSerialization => "could not serialize to value",
+        .BadInclude => "could not render include",
+        .EvalBlock => "could not render block",
+        .CannotUnpack => "cannot unpack",
+        .InvalidDelimiter => "invalid custom delimiters",
+        .UnknownBlock => "unknown block",
+        .RecursionLimit => "recursion limit exceeded",
+    }
+}
+
+/// Typed error returned by lexing, parsing, loading, or rendering templates.
+@derive(Eq)
+pub struct Error {
+    pub kind: ErrorKind
+    pub detail: str
+    pub name: Option<str> = .None
+    pub line: Option<u32> = .None
+    pub span: Option<Span> = .None
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        s.push(e.kind.description())
+        if !e.detail.is_empty() {
+            s.push(": ")
+            s.push(e.detail)
+        }
+        if e.name is .Some(name) {
+            s.push(" (in ")
+            s.push(name)
+            if e.line is .Some(ln) {
+                s.push(":")
+                std.text.push_u64(mut s, ln.to_u64())
+            }
+            s.push(")")
+        } else if e.line is .Some(ln) {
+            s.push(" (line ")
+            std.text.push_u64(mut s, ln.to_u64())
+            s.push(")")
+        }
+    }
+}
+
+/// Construct a new `Error` with kind and detail message.
+pub fn Error.new(kind: ErrorKind, detail: str) -> Error {
+    Error { kind, detail: detail.clone(), name: .None, line: .None, span: .None }
+}
+
+/// Construct a `TemplateNotFound` error for `name`.
+pub fn Error.not_found(name: str) -> Error {
+    Error {
+        kind: .TemplateNotFound,
+        detail: "template \"$name\" does not exist",
+        name: .None,
+        line: .None,
+        span: .None,
+    }
+}
+
+/// Attach a template filename and span to `e` if none is set yet.
+pub fn Error.with_location(move e: Error, filename: str, span: Span) -> Error {
+    if e.name is .None {
+        Error {
+            kind: e.kind,
+            detail: e.detail,
+            name: .Some(filename.clone()),
+            line: .Some(span.start_line),
+            span: .Some(span),
+        }
+    } else {
+        e
+    }
+}
+
+/// Attach a template filename and line to `e` if none is set yet.
+pub fn Error.with_name_line(move e: Error, filename: str, line: u32) -> Error {
+    if e.name is .None {
+        Error {
+            kind: e.kind,
+            detail: e.detail,
+            name: .Some(filename.clone()),
+            line: .Some(line),
+            span: e.span,
+        }
+    } else {
+        e
+    }
+}
+
+priv fn make_error(kind: ErrorKind, detail: str) -> Error {
+    Error { kind, detail: detail.clone(), name: .None, line: .None, span: .None }
+}
+
+priv fn syntax_err(detail: str) -> Error {
+    Error { kind: .SyntaxError, detail: detail.clone(), name: .None, line: .None, span: .None }
+}
+
+priv fn syntax_err_at(filename: str, span: Span, detail: str) -> Error {
+    Error {
+        kind: .SyntaxError,
+        detail: detail.clone(),
+        name: .Some(filename.clone()),
+        line: .Some(span.start_line),
+        span: .Some(span),
+    }
+}
+
+/// Auto-escaping mode applied when rendering expressions.
+@derive(Copy, Eq, Show)
+pub enum AutoEscape {
+    None
+    Html
+    Json
+}
+
+/// Controls how undefined values behave during evaluation and rendering.
+@derive(Copy, Eq, Show)
+pub enum UndefinedBehavior {
+    /// Printing yields `""`, iteration is empty, truthiness is `false`, attribute chaining fails.
+    Lenient
+    /// Like `Lenient`, and attribute/index lookups on undefined yield undefined.
+    Chainable
+    /// Printing, iteration, and coercion fail; truthiness checks (`if x`, `not x`) yield `false`.
+    SemiStrict
+    /// Printing, iteration, coercion, attribute access, and truthiness checks all fail.
+    Strict
+}
+
+/// Template delimiter and whitespace configuration.
+@derive(Eq)
+pub struct SyntaxConfig {
+    pub block_start: str = "{%"
+    pub block_end: str = "%}"
+    pub variable_start: str = "{{"
+    pub variable_end: str = "}}"
+    pub comment_start: str = "{#"
+    pub comment_end: str = "#}"
+    pub keep_trailing_newline: bool = false
+    pub lstrip_blocks: bool = false
+    pub trim_blocks: bool = false
+}
+
+/// Return the default Jinja2 `SyntaxConfig`.
+pub fn SyntaxConfig.default() -> SyntaxConfig {
+    SyntaxConfig {}
+}
+
+/// Validate custom delimiters in `cfg`.
+pub fn SyntaxConfig.validate(cfg: SyntaxConfig) fails { Error } {
+    if cfg.block_start.is_empty() || cfg.block_end.is_empty()
+        || cfg.variable_start.is_empty() || cfg.variable_end.is_empty()
+        || cfg.comment_start.is_empty() || cfg.comment_end.is_empty()
+    {
+        fail make_error(.InvalidDelimiter, "delimiters must not be empty")
+    }
+    if cfg.block_start == cfg.variable_start
+        || cfg.block_start == cfg.comment_start
+        || cfg.variable_start == cfg.comment_start
+    {
+        fail make_error(.InvalidDelimiter, "start delimiters must be distinct")
+    }
+}
+
+/// Engine-wide evaluation and security limits and options.
+@derive(Eq)
+pub struct Config {
+    pub auto_escape: Option<AutoEscape> = .None
+    pub undefined_behavior: UndefinedBehavior = .Lenient
+    pub syntax: SyntaxConfig = SyntaxConfig {}
+    pub max_depth: u64 = 64
+    pub max_loop_iterations: u64 = 1_000_000
+    pub pycompat_methods: bool = false
+}
+
+/// Return the default `Config`.
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+/// Deterministic default SipHash key for pure `caps: []` maps (callers may pass their own key
+/// via `MemStore.with_key` when stronger host-seeded HashDoS isolation is desired).
+priv fn default_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x75u8, 0x65u8, 0x73u8, 0x70u8, 0x65u8, 0x6du8, 0x6fu8, 0x73u8,
+        0x6du8, 0x6fu8, 0x64u8, 0x6eu8, 0x61u8, 0x72u8, 0x6fu8, 0x64u8,
+    ])
+}
+
+/// Service interface for loading templates by name (`extends`, `include`, `import`, `render`).
+pub service TemplateLoader default TemplateLoader.Empty {
+    fn load(name: str) -> Option<str> fails { Error }
+}
+
+/// Default empty `TemplateLoader` that finds no external templates.
+pub layer TemplateLoader.Empty: TemplateLoader {
+    fn load(_name: str) -> Option<str> fails { Error } {
+        .None
+    }
+}
+
+/// In-memory template collection backed by `std.SecureMap` for use with `MemLoader`.
+pub struct MemStore {
+    priv templates: std.SecureMap<str, str>
+}
+
+/// Create an empty `MemStore`.
+pub fn MemStore.new() -> MemStore {
+    MemStore { templates: std.SecureMap.with_key<str, str>(default_sip_key()) }
+}
+
+/// Create an empty `MemStore` with a caller-supplied SipHash key.
+pub fn MemStore.with_key(key: std.crypto.SipKey) -> MemStore {
+    MemStore { templates: std.SecureMap.with_key<str, str>(key) }
+}
+
+/// Insert or replace a named template source in `store`.
+pub fn MemStore.add(mut store: MemStore, name: str, source: str) {
+    store.templates.insert(name.clone(), source.clone())
+}
+
+/// Remove a named template from `store`, returning its previous source if present.
+pub fn MemStore.remove(mut store: MemStore, name: str) -> Option<str> {
+    store.templates.remove(name)
+}
+
+/// Return true if `store` holds a template named `name`.
+pub fn MemStore.contains(store: MemStore, name: str) -> bool {
+    store.templates.contains_str(name)
+}
+
+/// Number of templates stored in `store`.
+pub fn MemStore.len(store: MemStore) -> u64 {
+    store.templates.len()
+}
+
+/// Borrow the source of `name` if present.
+pub fn MemStore.get_view(store: MemStore, name: str) -> Option<view str> {
+    store.templates.get_view_str(name)
+}
+
+/// In-memory `TemplateLoader` layer serving templates from a `MemStore`.
+pub layer MemLoader(store: MemStore): TemplateLoader {
+    fn load(name: str) -> Option<str> fails { Error } {
+        store.templates.get_cloned_str(name)
+    }
+}

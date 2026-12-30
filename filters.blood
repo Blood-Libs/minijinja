@@ -1,0 +1,1470 @@
+/// Built-in Jinja2 / MiniJinja filters with full positional and keyword argument support.
+namespace minijinja
+
+/// Single named keyword argument passed to a call, filter, test, or macro.
+pub struct KwargEntry {
+    pub name: str
+    pub value: Value
+}
+
+/// Return true if `name` is a registered built-in filter name.
+pub fn is_builtin_filter(name: str) -> bool {
+    name == "upper" || name == "lower" || name == "title" || name == "capitalize"
+        || name == "trim" || name == "replace" || name == "split" || name == "lines"
+        || name == "join" || name == "length" || name == "count" || name == "first"
+        || name == "last" || name == "reverse" || name == "sort" || name == "unique"
+        || name == "default" || name == "d" || name == "escape" || name == "e"
+        || name == "safe" || name == "tojson" || name == "int" || name == "float"
+        || name == "abs" || name == "round" || name == "batch" || name == "slice"
+        || name == "list" || name == "items" || name == "dictsort" || name == "indent"
+        || name == "select" || name == "reject" || name == "selectattr" || name == "rejectattr"
+        || name == "map" || name == "attr" || name == "urlencode" || name == "string"
+        || name == "bool" || name == "min" || name == "max" || name == "sum"
+        || name == "groupby" || name == "chain" || name == "zip" || name == "pprint"
+}
+
+priv fn kwarg_get(kwargs: [KwargEntry], name: str) -> Option<Value> {
+    for kw in kwargs {
+        if kw.name == name {
+            return .Some(kw.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn kwarg_check_allowed(filter_name: str, kwargs: [KwargEntry], allowed: [str]) fails { Error } {
+    for kw in kwargs {
+        let ok: bool = for a in allowed {
+            if kw.name == a {
+                break true
+            }
+        } else {
+            false
+        }
+        if !ok {
+            fail make_error(.TooManyArguments, "unknown keyword argument '${kw.name}' for filter '$filter_name'")
+        }
+    }
+}
+
+priv fn check_no_args(filter_name: str, pos: [Value], kwargs: [KwargEntry]) fails { Error } {
+    if !pos.is_empty() || !kwargs.is_empty() {
+        fail make_error(.TooManyArguments, "filter '$filter_name' takes no arguments")
+    }
+}
+
+priv fn val_to_str_checked(v: Value, undef: UndefinedBehavior) -> (str, bool) fails { Error } {
+    assert_not_strict_undef(v, undef)?
+    match v {
+        .SafeStr(s) => (s.clone(), true),
+        .Str(s) => (s.clone(), false),
+        _ => (v.to_display_str(), false),
+    }
+}
+
+priv fn wrap_safety(s: str, is_safe: bool) -> Value {
+    if is_safe { .SafeStr(s.clone()) } else { .Str(s.clone()) }
+}
+
+priv fn filter_title(s: str) -> str {
+    let n: u64 = s.len()
+    let out: str = std.text.with_capacity(n)
+    let capitalize: bool = true
+    let i: u64 = 0u64
+    while i < n {
+        let dec = std.text.decode_char(s, i)
+        let ch: view str = s[i..i + dec.len]
+        let is_sep: bool = if dec.len == 1u64 {
+            let b: u8 = s.byte(i)
+            b == '-' || b == '(' || b == '{' || b == '[' || b == '<' || is_ws_byte(b)
+        } else {
+            false
+        }
+        if is_sep {
+            out.push(ch)
+            capitalize = true
+        } else if capitalize {
+            out.push(std.text.upper(ch))
+            capitalize = false
+        } else {
+            out.push(std.text.lower(ch))
+        }
+        i += dec.len
+    }
+    out
+}
+
+priv fn filter_capitalize(s: str) -> str {
+    if s.is_empty() { return "" }
+    let dec = std.text.decode_char(s, 0u64)
+    let first: view str = s[0..dec.len]
+    let rest: view str = s[dec.len..s.len()]
+    let out: str = std.text.with_capacity(s.len())
+    out.push(std.text.upper(first))
+    out.push(std.text.lower(rest))
+    out
+}
+
+priv fn replace_limited(s: str, from: str, to: str, max_count: u64) -> str {
+    if max_count == 0u64 {
+        return s.clone()
+    }
+    if from.is_empty() {
+        // Python/MiniJinja behavior: inserting `to` around each char
+        let chars = str_chars_vec(s)
+        let out: str = ""
+        let replaced: u64 = 0u64
+        for ch in chars {
+            if replaced < max_count {
+                out.push(to)
+                replaced += 1u64
+            }
+            out.push(ch)
+        }
+        if replaced < max_count {
+            out.push(to)
+        }
+        return out
+    }
+    let out: str = ""
+    let pos: u64 = 0u64
+    let n: u64 = s.len()
+    let flen: u64 = from.len()
+    let count: u64 = 0u64
+    while pos <= n && count < max_count {
+        match std.text.find_sub_in(s, pos, n, from) {
+            .Some(hit) => {
+                if hit > pos {
+                    out.push(s[pos..hit])
+                }
+                out.push(to)
+                pos = hit + flen
+                count += 1u64
+            },
+            .None => break,
+        }
+    }
+    if pos < n {
+        out.push(s[pos..n])
+    }
+    out
+}
+
+priv fn cmp_val_case(a: Value, b: Value, case_sensitive: bool, reverse: bool) -> Ordering {
+    let ord: Ordering = if !case_sensitive {
+        match (a.as_str_view(), b.as_str_view()) {
+            (.Some(sa), .Some(sb)) => cmp_str(std.text.lower(sa), std.text.lower(sb)),
+            _ => val_cmp(a, b),
+        }
+    } else {
+        val_cmp(a, b)
+    }
+    if reverse {
+        match ord {
+            .Less => .Greater,
+            .Equal => .Equal,
+            .Greater => .Less,
+        }
+    } else {
+        ord
+    }
+}
+
+priv struct KeyedItem {
+    pub key: Value
+    pub item: Value
+}
+
+priv fn sort_keyed_items(mut items: Vec<KeyedItem>, case_sensitive: bool, reverse: bool) {
+    // Stable insertion/merge sort preserving equal-key order (matches Python Timsort stability).
+    let n: u64 = items.len()
+    if n <= 1u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 {
+            let ord = cmp_val_case(items[j - 1u64].key, items[j].key, case_sensitive, reverse)
+            if ord is .Greater {
+                let tmp = items[j - 1u64].clone()
+                items[j - 1u64] = items[j].clone()
+                items[j] = move tmp
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn extract_sort_key(
+    item: Value,
+    attr_spec: str,
+    case_sensitive: bool,
+    namespaces: [NamespaceObj],
+) -> Value {
+    if attr_spec.contains(",") {
+        let parts = attr_spec.split(",")
+        let composite: Vec<Value> = []
+        for p in parts {
+            let trimmed = p.trim()
+            if !trimmed.is_empty() {
+                let part_val = val_get_path(item, trimmed, namespaces)
+                if !case_sensitive {
+                    match part_val.as_str_view() {
+                        .Some(s) => composite.push(.Str(std.text.lower(s))),
+                        .None => composite.push(move part_val),
+                    }
+                } else {
+                    composite.push(move part_val)
+                }
+            }
+        }
+        .Seq(move composite)
+    } else {
+        val_get_path(item, attr_spec, namespaces)
+    }
+}
+
+priv fn val_to_bool_arg(v: Value, label: str) -> bool fails { Error } {
+    match v {
+        .Bool(b) => b,
+        _ => fail make_error(.InvalidOperation, "$label must be a boolean"),
+    }
+}
+
+priv fn val_to_i64_arg(v: Value, label: str) -> i64 fails { Error } {
+    match v {
+        .Int(n) => n,
+        .Bool(b) => if b { 1i64 } else { 0i64 },
+        _ => fail make_error(.InvalidOperation, "$label must be an integer"),
+    }
+}
+
+priv fn pow10_i64(exp: u64) -> Option<i64> {
+    let acc: i64 = 1i64
+    for _ in 0..exp {
+        acc = try {
+            acc.checked_mul(10i64)?
+        } catch {
+            std.Overflow {} => return .None
+        }
+    }
+    .Some(acc)
+}
+
+priv fn filter_round(val: Value, pos: [Value], kwargs: [KwargEntry]) -> Value fails { Error } {
+    kwarg_check_allowed("round", kwargs, ["precision", "method"])?
+    if pos.len() > 2u64 {
+        fail make_error(.TooManyArguments, "filter 'round' takes at most 2 positional arguments")
+    }
+    let precision: i64 = if pos.len() >= 1u64 {
+        val_to_i64_arg(pos[0], "precision")?
+    } else if kwarg_get(kwargs, "precision") is .Some(pv) {
+        val_to_i64_arg(pv, "precision")?
+    } else {
+        0i64
+    }
+    let method: str = if pos.len() >= 2u64 {
+        match pos[1].as_str() {
+            .Some(m) => m,
+            .None => fail make_error(.InvalidOperation, "round method must be a string"),
+        }
+    } else if kwarg_get(kwargs, "method") is .Some(mv) {
+        match mv.as_str() {
+            .Some(m) => m,
+            .None => fail make_error(.InvalidOperation, "round method must be a string"),
+        }
+    } else {
+        "common"
+    }
+    if method != "common" && method != "ceil" && method != "floor" {
+        fail make_error(.InvalidOperation, "method must be common, ceil or floor")
+    }
+    match val {
+        .Int(n) => {
+            if precision >= 0i64 {
+                return .Int(n)
+            }
+            let p_u64: u64 = (-precision).to_u64()
+            let .Some(factor) = pow10_i64(p_u64) else {
+                return .Int(0i64)
+            }
+            if method == "floor" {
+                let q = op_floor_div(.Int(n), .Int(factor))?
+                op_mul(q, .Int(factor))?
+            } else if method == "ceil" {
+                let rem = op_rem(.Int(n), .Int(factor))?
+                let q = op_floor_div(.Int(n), .Int(factor))?
+                let is_zero: bool = match rem { .Int(r) => r == 0i64, _ => false }
+                if is_zero {
+                    op_mul(q, .Int(factor))?
+                } else {
+                    let q1 = op_add(q, .Int(1i64), .None, .Lenient)?
+                    op_mul(q1, .Int(factor))?
+                }
+            } else {
+                let scaled = n.to_f64() / factor.to_f64()
+                let rounded = std.f64.round_ties_even(scaled)
+                .Int((rounded * factor.to_f64()).to_i64())
+            }
+        },
+        .Float(x) => {
+            if !std.f64.is_finite(x) {
+                return .Float(x)
+            }
+            let factor: f64 = std.f64.pow(10.0f64, precision.to_f64())
+            let scaled: f64 = x * factor
+            let rounded: f64 = if method == "ceil" {
+                std.f64.ceil(scaled)
+            } else if method == "floor" {
+                std.f64.floor(scaled)
+            } else {
+                std.f64.round_ties_even(scaled)
+            }
+            let res: f64 = rounded / factor
+            .Float(if res == 0.0f64 { 0.0f64 } else { res })
+        },
+        _ => fail make_error(.InvalidOperation, "cannot round value (${val.kind().name()})"),
+    }
+}
+
+priv fn strip_one_trailing_nl(s: str) -> str {
+    let end: u64 = s.len()
+    let bs: [u8] = s
+    if end > 0u64 && bs[end - 1u64] == '\n' {
+        end -= 1u64
+        if end > 0u64 && bs[end - 1u64] == '\r' {
+            end -= 1u64
+        }
+    }
+    s[0..end].clone()
+}
+
+priv fn filter_indent(
+    val: Value,
+    pos: [Value],
+    kwargs: [KwargEntry],
+    undef: UndefinedBehavior,
+) -> Value fails { Error } {
+    kwarg_check_allowed("indent", kwargs, ["width", "first", "blank"])?
+    if pos.len() > 3u64 {
+        fail make_error(.TooManyArguments, "filter 'indent' takes at most 3 positional arguments")
+    }
+    let (raw, is_safe) = val_to_str_checked(val, undef)?
+    let width_val: Option<Value> = if pos.len() >= 1u64 {
+        .Some(pos[0].clone())
+    } else {
+        kwarg_get(kwargs, "width")
+    }
+    let indent_str: str = match width_val {
+        .None => "    ",
+        .Some(wv) => match wv {
+            .Str(s) | .SafeStr(s) => s.clone(),
+            .Int(n) => {
+                if n < 0i64 {
+                    fail make_error(.InvalidOperation, "indent width must be non-negative")
+                }
+                let sp: str = ""
+                push_spaces(mut sp, n.to_u64())
+                sp
+            },
+            _ => fail make_error(.InvalidOperation, "indent width must be an integer or string"),
+        },
+    }
+    let first: bool = if pos.len() >= 2u64 {
+        val_to_bool_arg(pos[1], "first")?
+    } else if kwarg_get(kwargs, "first") is .Some(v) {
+        val_to_bool_arg(v, "first")?
+    } else {
+        false
+    }
+    let blank: bool = if pos.len() >= 3u64 {
+        val_to_bool_arg(pos[2], "blank")?
+    } else if kwarg_get(kwargs, "blank") is .Some(v) {
+        val_to_bool_arg(v, "blank")?
+    } else {
+        false
+    }
+    let input = strip_one_trailing_nl(raw)
+    let lines = input.split("\n")
+    let out: str = ""
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if i == 0u64 && !first {
+            out.push(line)
+        } else if line.is_empty() || line == "\r" {
+            if blank {
+                out.push(indent_str)
+            }
+            out.push(line)
+        } else {
+            out.push(indent_str)
+            out.push(line)
+        }
+        if i + 1u64 < lines.len() {
+            out.push_byte('\n')
+        }
+    }
+    wrap_safety(out, is_safe)
+}
+
+priv fn filter_int(val: Value, pos: [Value], kwargs: [KwargEntry]) -> Value fails { Error } {
+    kwarg_check_allowed("int", kwargs, ["default", "base"])?
+    if pos.len() > 2u64 {
+        fail make_error(.TooManyArguments, "filter 'int' takes at most 2 positional arguments")
+    }
+    let default_val: i64 = if pos.len() >= 1u64 {
+        val_to_i64_arg(pos[0], "default")?
+    } else if kwarg_get(kwargs, "default") is .Some(v) {
+        val_to_i64_arg(v, "default")?
+    } else {
+        0i64
+    }
+    let has_explicit_default: bool = pos.len() >= 1u64 || kwarg_get(kwargs, "default") is .Some(_)
+    let base: i64 = if pos.len() >= 2u64 {
+        val_to_i64_arg(pos[1], "base")?
+    } else if kwarg_get(kwargs, "base") is .Some(v) {
+        val_to_i64_arg(v, "base")?
+    } else {
+        10i64
+    }
+    if base != 0i64 && (base < 2i64 || base > 36i64) {
+        fail make_error(.InvalidOperation, "base must be >= 2 and <= 36, or 0")
+    }
+    match val {
+        .Int(n) => .Int(n),
+        .Bool(b) => .Int(if b { 1i64 } else { 0i64 }),
+        .Float(x) => .Int(std.f64.trunc(x).to_i64()),
+        .Str(s) | .SafeStr(s) => {
+            let trimmed = s.trim()
+            let neg: bool = false
+            let body: view str = if trimmed.starts_with("-") {
+                neg = true
+                trimmed[1..trimmed.len()]
+            } else if trimmed.starts_with("+") {
+                trimmed[1..trimmed.len()]
+            } else {
+                trimmed
+            }
+            let radix: u8 = if base == 0i64 {
+                if body.starts_with("0x") || body.starts_with("0X") {
+                    body = body[2..body.len()]
+                    16u8
+                } else if body.starts_with("0o") || body.starts_with("0O") {
+                    body = body[2..body.len()]
+                    8u8
+                } else if body.starts_with("0b") || body.starts_with("0B") {
+                    body = body[2..body.len()]
+                    2u8
+                } else {
+                    10u8
+                }
+            } else {
+                if base == 16i64 && (body.starts_with("0x") || body.starts_with("0X")) {
+                    body = body[2..body.len()]
+                } else if base == 8i64 && (body.starts_with("0o") || body.starts_with("0O")) {
+                    body = body[2..body.len()]
+                } else if base == 2i64 && (body.starts_with("0b") || body.starts_with("0B")) {
+                    body = body[2..body.len()]
+                }
+                base.to_u8()
+            }
+            let signed_str: str = if neg {
+                let tmp: str = "-"
+                tmp.push(body)
+                tmp
+            } else {
+                body.to_owned()
+            }
+            let parsed_i: Option<i64> = try {
+                .Some(std.num.parse_i64_radix(signed_str, radix)?)
+            } catch {
+                std.Malformed { .. } | std.Overflow {} => .None
+            }
+            if parsed_i is .Some(n) {
+                return .Int(n)
+            }
+            if radix == 10u8 {
+                let parsed_f: Option<f64> = try {
+                    .Some(std.num.parse_f64(trimmed)?)
+                } catch {
+                    std.Malformed { .. } => .None
+                }
+                if parsed_f is .Some(fv) {
+                    return .Int(std.f64.trunc(fv).to_i64())
+                }
+            }
+            if has_explicit_default {
+                .Int(default_val)
+            } else {
+                fail make_error(.InvalidOperation, "cannot convert string '$s' to integer")
+            }
+        },
+        .Undefined | .SilentUndefined | .None => .Int(default_val),
+        _ => {
+            if has_explicit_default {
+                .Int(default_val)
+            } else {
+                fail make_error(.InvalidOperation, "cannot convert ${val.kind().name()} to integer")
+            }
+        },
+    }
+}
+
+priv fn filter_float(val: Value, pos: [Value], kwargs: [KwargEntry]) -> Value fails { Error } {
+    kwarg_check_allowed("float", kwargs, ["default"])?
+    if pos.len() > 1u64 {
+        fail make_error(.TooManyArguments, "filter 'float' takes at most 1 positional argument")
+    }
+    let has_explicit_default: bool = pos.len() >= 1u64 || kwarg_get(kwargs, "default") is .Some(_)
+    let default_val: f64 = if pos.len() >= 1u64 {
+        match pos[0].as_f64() {
+            .Some(f) => f,
+            .None => fail make_error(.InvalidOperation, "float default must be numeric"),
+        }
+    } else if kwarg_get(kwargs, "default") is .Some(v) {
+        match v.as_f64() {
+            .Some(f) => f,
+            .None => fail make_error(.InvalidOperation, "float default must be numeric"),
+        }
+    } else {
+        0.0f64
+    }
+    match val {
+        .Float(x) => .Float(x),
+        .Int(n) => .Float(n.to_f64()),
+        .Bool(b) => .Float(if b { 1.0f64 } else { 0.0f64 }),
+        .Str(s) | .SafeStr(s) => {
+            let trimmed = s.trim()
+            let parsed: Option<f64> = try {
+                .Some(std.num.parse_f64(trimmed)?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            match parsed {
+                .Some(x) => .Float(x),
+                .None => {
+                    if has_explicit_default {
+                        .Float(default_val)
+                    } else {
+                        fail make_error(.InvalidOperation, "cannot convert string '$s' to float")
+                    }
+                },
+            }
+        },
+        .Undefined | .SilentUndefined | .None => .Float(default_val),
+        _ => {
+            if has_explicit_default {
+                .Float(default_val)
+            } else {
+                fail make_error(.InvalidOperation, "cannot convert ${val.kind().name()} to float")
+            }
+        },
+    }
+}
+
+priv fn filter_select_or_reject(
+    mut st: EvalState,
+    invert: bool,
+    val: Value,
+    attr: Option<str>,
+    pos: [Value],
+    kwargs: [KwargEntry],
+) -> Value fails { Error } {
+    let items = val_to_iter_vec(val, st.namespaces.view_of(), st.config.undefined_behavior)?
+    let test_name: Option<str> = if !pos.is_empty() {
+        match pos[0].as_str() {
+            .Some(tn) => .Some(tn),
+            .None => fail make_error(.InvalidOperation, "test name must be a string"),
+        }
+    } else {
+        .None
+    }
+    let test_args: Vec<Value> = []
+    if pos.len() > 1u64 {
+        for i in 1u64..pos.len() {
+            test_args.push(pos[i].clone())
+        }
+    }
+    let out: Vec<Value> = []
+    for item in items {
+        let target_val: Value = match attr {
+            .Some(ref_attr) => val_get_path(item, ref_attr, st.namespaces.view_of()),
+            .None => item.clone(),
+        }
+        let passed: bool = match test_name {
+            .Some(tname) => eval_builtin_test(
+                tname,
+                target_val,
+                test_args.view_of(),
+                kwargs,
+                st.namespaces.view_of(),
+                st.config.undefined_behavior,
+            )?,
+            .None => target_val.is_true(),
+        }
+        if passed != invert {
+            out.push(item.clone())
+        }
+    }
+    .Seq(move out)
+}
+
+/// Apply a built-in filter `name` to `val` with positional and keyword arguments.
+priv fn eval_builtin_filter(
+    mut st: EvalState,
+    name: str,
+    val: Value,
+    pos: [Value],
+    kwargs: [KwargEntry],
+) -> Value from {} fails { Error } {
+    let undef = st.config.undefined_behavior
+
+    if name == "upper" {
+        check_no_args(name, pos, kwargs)?
+        let (s, safe) = val_to_str_checked(val, undef)?
+        wrap_safety(std.text.upper(s), safe)
+    } else if name == "lower" {
+        check_no_args(name, pos, kwargs)?
+        let (s, safe) = val_to_str_checked(val, undef)?
+        wrap_safety(std.text.lower(s), safe)
+    } else if name == "title" {
+        check_no_args(name, pos, kwargs)?
+        let (s, _) = val_to_str_checked(val, undef)?
+        .Str(filter_title(s))
+    } else if name == "capitalize" {
+        check_no_args(name, pos, kwargs)?
+        let (s, safe) = val_to_str_checked(val, undef)?
+        wrap_safety(filter_capitalize(s), safe)
+    } else if name == "trim" {
+        if !kwargs.is_empty() || pos.len() > 1u64 {
+            fail make_error(.TooManyArguments, "filter 'trim' takes at most 1 positional argument")
+        }
+        let (s, safe) = val_to_str_checked(val, undef)?
+        let res: str = if pos.len() == 1u64 {
+            let (chars, _) = val_to_str_checked(pos[0], undef)?
+            std.text.trim_matches(s, chars)
+        } else {
+            s.trim()
+        }
+        wrap_safety(res, safe)
+    } else if name == "replace" {
+        kwarg_check_allowed(name, kwargs, ["count"])?
+        if pos.len() < 2u64 {
+            fail make_error(.MissingArgument, "filter 'replace' requires 'old' and 'new' arguments")
+        }
+        if pos.len() > 3u64 {
+            fail make_error(.TooManyArguments, "filter 'replace' takes at most 3 positional arguments")
+        }
+        let count_opt: Option<i64> = if pos.len() == 3u64 {
+            .Some(val_to_i64_arg(pos[2], "count")?)
+        } else if kwarg_get(kwargs, "count") is .Some(cv) {
+            .Some(val_to_i64_arg(cv, "count")?)
+        } else {
+            .None
+        }
+        let max_count: u64 = match count_opt {
+            .None => std.u64.MAX,
+            .Some(c) => if c < 0i64 { std.u64.MAX } else { c.to_u64() },
+        }
+        let (s_raw, s_safe) = val_to_str_checked(val, undef)?
+        let (from_raw, from_safe) = val_to_str_checked(pos[0], undef)?
+        let (to_raw, to_safe) = val_to_str_checked(pos[1], undef)?
+        let safety_aware: bool = !(st.auto_escape is .None) && (s_safe || from_safe || to_safe)
+        if safety_aware {
+            let s_esc: str = ""
+            write_escaped(mut s_esc, st.auto_escape, val, undef)?
+            let to_esc: str = ""
+            write_escaped(mut to_esc, st.auto_escape, pos[1], undef)?
+            .SafeStr(replace_limited(s_esc, from_raw, to_esc, max_count))
+        } else {
+            .Str(replace_limited(s_raw, from_raw, to_raw, max_count))
+        }
+    } else if name == "split" {
+        if !kwargs.is_empty() || pos.len() > 2u64 {
+            fail make_error(.TooManyArguments, "filter 'split' takes at most 2 positional arguments")
+        }
+        let (s, safe) = val_to_str_checked(val, undef)?
+        let sep_opt: Option<str> = if pos.len() >= 1u64 && !pos[0].is_none() && !pos[0].is_undefined() {
+            let (sp, _) = val_to_str_checked(pos[0], undef)?
+            .Some(sp)
+        } else {
+            .None
+        }
+        let maxsplit_opt: Option<i64> = if pos.len() >= 2u64 && !pos[1].is_none() && !pos[1].is_undefined() {
+            .Some(val_to_i64_arg(pos[1], "maxsplit")?)
+        } else {
+            .None
+        }
+        let parts: Vec<str> = match sep_opt {
+            .None => {
+                match maxsplit_opt {
+                    .Some(ms) if ms >= 0i64 => {
+                        let out_p: Vec<str> = []
+                        let n: u64 = s.len()
+                        let bs: [u8] = s
+                        let i: u64 = 0u64
+                        let splits: i64 = 0i64
+                        while i < n && is_ws_byte(bs[i]) { i += 1u64 }
+                        while i < n && splits < ms {
+                            let start: u64 = i
+                            while i < n && !is_ws_byte(bs[i]) { i += 1u64 }
+                            out_p.push(s[start..i].clone())
+                            splits += 1i64
+                            while i < n && is_ws_byte(bs[i]) { i += 1u64 }
+                        }
+                        if i < n {
+                            out_p.push(s[i..n].clone())
+                        }
+                        out_p
+                    },
+                    _ => std.text.split_whitespace(s),
+                }
+            },
+            .Some(sep) => {
+                if sep.is_empty() {
+                    fail make_error(.InvalidOperation, "empty separator")
+                }
+                match maxsplit_opt {
+                    .Some(ms) if ms >= 0i64 => std.text.splitn(s, sep, ms.to_u64() + 1u64),
+                    _ => s.split(sep),
+                }
+            },
+        }
+        let out: Vec<Value> = Vec.with_capacity(parts.len())
+        for p in move parts {
+            out.push(wrap_safety(p, safe))
+        }
+        .Seq(move out)
+    } else if name == "lines" {
+        check_no_args(name, pos, kwargs)?
+        let (s, safe) = val_to_str_checked(val, undef)?
+        let ls = s.lines()
+        let out: Vec<Value> = Vec.with_capacity(ls.len())
+        for l in move ls {
+            out.push(wrap_safety(l, safe))
+        }
+        .Seq(move out)
+    } else if name == "join" {
+        kwarg_check_allowed(name, kwargs, ["d", "attribute"])?
+        if pos.len() > 2u64 {
+            fail make_error(.TooManyArguments, "filter 'join' takes at most 2 positional arguments")
+        }
+        let sep_val: Value = if pos.len() >= 1u64 {
+            pos[0].clone()
+        } else if kwarg_get(kwargs, "d") is .Some(dv) {
+            dv
+        } else {
+            .Str("")
+        }
+        let attr_opt: Option<str> = if pos.len() >= 2u64 {
+            pos[1].as_str()
+        } else if kwarg_get(kwargs, "attribute") is .Some(av) {
+            av.as_str()
+        } else {
+            .None
+        }
+        let items = val_to_iter_vec(val, st.namespaces.view_of(), undef)?
+        let (sep_str, sep_safe) = val_to_str_checked(sep_val, undef)?
+        let any_safe: bool = sep_safe
+        let resolved: Vec<Value> = Vec.with_capacity(items.len())
+        for item in items {
+            let cur: Value = match attr_opt {
+                .Some(attr_name) => val_get_path(item, attr_name, st.namespaces.view_of()),
+                .None => item.clone(),
+            }
+            if cur.is_safe() { any_safe = true }
+            resolved.push(move cur)
+        }
+        let safety_aware: bool = !(st.auto_escape is .None) && any_safe
+        let out: str = ""
+        let sep_out: str = if safety_aware {
+            let tmp: str = ""
+            write_escaped(mut tmp, st.auto_escape, sep_val, undef)?
+            tmp
+        } else {
+            sep_str
+        }
+        for i in 0..resolved.len() {
+            if i > 0u64 { out.push(sep_out) }
+            if safety_aware {
+                write_escaped(mut out, st.auto_escape, resolved[i], undef)?
+            } else {
+                push_value_display(mut out, resolved[i])
+            }
+        }
+        if safety_aware { .SafeStr(out) } else { .Str(out) }
+    } else if name == "length" || name == "count" {
+        check_no_args(name, pos, kwargs)?
+        if val.is_undefined() {
+            assert_not_strict_undef(val, undef)?
+            return .Int(0i64)
+        }
+        match val {
+            .Namespace(id) => {
+                let n: u64 = if id < st.namespaces.len() { st.namespaces[id].entries.len() } else { 0u64 }
+                .Int(n.to_i64())
+            },
+            _ => match val.len() {
+                .Some(n) => .Int(n.to_i64()),
+                .None => fail make_error(.InvalidOperation, "cannot calculate length of value of type ${val.kind().name()}"),
+            },
+        }
+    } else if name == "first" {
+        check_no_args(name, pos, kwargs)?
+        if val.is_undefined() {
+            assert_not_strict_undef(val, undef)?
+            return val.clone()
+        }
+        match val {
+            .Str(s) | .SafeStr(s) => {
+                if s.is_empty() {
+                    .Undefined
+                } else {
+                    let dec = std.text.decode_char(s, 0u64)
+                    wrap_safety(s[0..dec.len].clone(), val.is_safe())
+                }
+            },
+            _ => {
+                let items = val_to_iter_vec(val, st.namespaces.view_of(), undef)?
+                if items.is_empty() { .Undefined } else { items[0].clone() }
+            },
+        }
+    } else if name == "last" {
+        check_no_args(name, pos, kwargs)?
+        if val.is_undefined() {
+            assert_not_strict_undef(val, undef)?
+            return val.clone()
+        }
+        match val {
+            .Str(s) | .SafeStr(s) => {
+                let chars = str_chars_vec(s)
+                if chars.is_empty() {
+                    .Undefined
+                } else {
+                    wrap_safety(chars[chars.len() - 1u64].clone(), val.is_safe())
+                }
+            },
+            _ => {
+                let items = val_to_iter_vec(val, st.namespaces.view_of(), undef)?
+                if items.is_empty() { .Undefined } else { items[items.len() - 1u64].clone() }
+            },
+        }
+    } else if name == "reverse" {
+        check_no_args(name, pos, kwargs)?
+        match val {
+            .Str(s) | .SafeStr(s) => {
+                let chars = str_chars_vec(s)
+                let out: str = std.text.with_capacity(s.len())
+                let i: u64 = chars.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    out.push(chars[i])
+                }
+                wrap_safety(out, val.is_safe())
+            },
+            _ => {
+                let items = val_to_iter_vec(val, st.namespaces.view_of(), undef)?
+                let out: Vec<Value> = Vec.with_capacity(items.len())
+                let i: u64 = items.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    out.push(items[i].clone())
+                }
+                .Seq(move out)
+            },
+        }
+    } else if name == "sort" {
+        kwarg_check_allowed(name, kwargs, ["reverse", "case_sensitive", "attribute"])?
+        if pos.len() > 3u64 {
+            fail make_error(.TooManyArguments, "filter 'sort' takes at most 3 positional arguments")
+        }
+        let reverse: bool = if pos.len() >= 1u64 {
+            val_to_bool_arg(pos[0], "reverse")?
+        } else if kwarg_get(kwargs, "reverse") is .Some(v) {
+            val_to_bool_arg(v, "reverse")?
+        } else {
+            false
+        }
+        let case_sensitive: bool = if pos.len() >= 2u64 {
+            val_to_bool_arg(pos[1], "case_sensitive")?
+        } else if kwarg_get(kwargs, "case_sensitive") is .Some(v) {
+            val_to_bool_arg(v, "case_sensitive")?
+        } else {
+            false
+        }
+        let attr_opt: Option<str> = if pos.len() >= 3u64 && !pos[2].is_none() {
+            pos[2].as_str()
+        } else if kwarg_get(kwargs, "attribute") is .Some(v) && !v.is_none() {
+            v.as_str()
+        } else {
+            .None
+        }
+        let items = val_to_iter_vec(val, st.namespaces.view_of(), undef)?
+        let keyed: Vec<KeyedItem> = Vec.with_capacity(items.len())
+        for item in items {
+            let k: Value = match attr_opt {
+                .Some(attr) => extract_sort_key(item, attr, case_sensitive, st.namespaces.view_of()),
+                .None => item.clone(),
+            }
+            keyed.push(KeyedItem { key: move k, item: item.clone() })
+        }
+        sort_keyed_items(mut keyed, case_sensitive, reverse)
+        let out: Vec<Value> = Vec.with_capacity(keyed.len())
+        for ki in move keyed {
+            out.push(move ki.item)
+        }
+        .Seq(move out)
+    } else if name == "unique" {
+        kwarg_check_allowed(name, kwargs, ["case_sensitive", "attribute"])?
+        if pos.len() > 2u64 {
+            fail make_error(.TooManyArguments, "filter 'unique' takes at most 2 positional arguments")
+        }
+        let case_sensitive: bool = if pos.len() >= 1u64 {
+            val_to_bool_arg(pos[0], "case_sensitive")?
+        } else if kwarg_get(kwargs, "case_sensitive") is .Some(v) {
+            val_to_bool_arg(v, "case_sensitive")?
+        } else {
+            false
+        }
+        let attr_opt: Option<str> = if pos.len() >= 2u64 && !pos[1].is_none() {
+            pos[1].as_str()
+        } else if kwarg_get(kwargs, "attribute") is .Some(v) && !v.is_none() {
+            v.as_str()
+        } else {
+            .None
+        }
+        let items = val_to_iter_vec(val, st.namespaces.view_of(), undef)?
+        let seen_keys: Vec<Value> = []
+        let out: Vec<Value> = []
+        for item in items {
+            let raw_k: Value = match attr_opt {
+                .Some(attr) => val_get_path(item, attr, st.namespaces.view_of()),
+                .None => item.clone(),
+            }
+            let norm_k: Value = if !case_sensitive {
+                match raw_k.as_str_view() {
+                    .Some(s) => .Str(std.text.lower(s)),
+                    .None => raw_k,
+                }
+            } else {
+                raw_k
+            }
+            let dup: bool = for sk in seen_keys {
+                if val_eq(sk, norm_k) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                seen_keys.push(move norm_k)
+                out.push(item.clone())
+            }
+        }
+        .Seq(move out)
+    } else if name == "default" || name == "d" {
+        kwarg_check_allowed(name, kwargs, ["default_value", "boolean"])?
+        if pos.len() > 2u64 {
+            fail make_error(.TooManyArguments, "filter 'default' takes at most 2 positional arguments")
+        }
+        let default_val: Value = if pos.len() >= 1u64 {
+            pos[0].clone()
+        } else if kwarg_get(kwargs, "default_value") is .Some(v) {
+            v
+        } else {
+            .Str("")
+        }
+        let use_bool: bool = if pos.len() >= 2u64 {
+            pos[1].is_true()
+        } else if kwarg_get(kwargs, "boolean") is .Some(v) {
+            v.is_true()
+        } else {
+            false
+        }
+        if val.is_undefined() || (use_bool && !val.is_true()) {
+            default_val
+        } else {
+            val.clone()
+        }
+    } else if name == "escape" || name == "e" {
+        check_no_args(name, pos, kwargs)?
+        if val.is_safe() {
+            return val.clone()
+        }
+        let out: str = ""
+        let mode = match st.auto_escape {
+            .None => AutoEscape.Html,
+            other => other,
+        }
+        write_escaped(mut out, mode, val, undef)?
+        .SafeStr(out)
+    } else if name == "safe" {
+        check_no_args(name, pos, kwargs)?
+        let (s, _) = val_to_str_checked(val, undef)?
+        .SafeStr(s)
+    } else if name == "tojson" {
+        kwarg_check_allowed(name, kwargs, ["indent"])?
+        if pos.len() > 1u64 {
+            fail make_error(.TooManyArguments, "filter 'tojson' takes at most 1 positional argument")
+        }
+        let indent_val: Option<Value> = if pos.len() == 1u64 {
+            .Some(pos[0].clone())
+        } else {
+            kwarg_get(kwargs, "indent")
+        }
+        let style: JsonStyle = match indent_val {
+            .None => .Spaced,
+            .Some(iv) => match iv {
+                .None | .Undefined | .SilentUndefined => .Spaced,
+                .Bool(b) => if b { .Pretty(2u64) } else { .Spaced },
+                .Int(n) => {
+                    if n < 0i64 {
+                        fail make_error(.InvalidOperation, "tojson indent must be non-negative")
+                    }
+                    .Pretty(n.to_u64())
+                },
+                _ => fail make_error(.InvalidOperation, "tojson indent must be a boolean or integer"),
+            },
+        }
+        let encoded = json_encode_value(val, style, true)?
+        .SafeStr(encoded)
+    } else if name == "int" {
+        filter_int(val, pos, kwargs)?
+    } else if name == "float" {
+        filter_float(val, pos, kwargs)?
+    } else if name == "abs" {
+        check_no_args(name, pos, kwargs)?
+        match val {
+            .Int(n) => {
+                if n == std.i64.MIN {
+                    fail make_error(.InvalidOperation, "integer overflow in abs")
+                }
+                .Int(if n < 0i64 { -n } else { n })
+            },
+            .Float(x) => .Float(std.f64.abs(x)),
+            _ => fail make_error(.InvalidOperation, "cannot compute abs of ${val.kind().name()}"),
+        }
+    } else if name == "round" {
+        filter_round(val, pos, kwargs)?
+    } else if name == "batch" {
+        if !kwargs.is_empty() || pos.len() < 1u64 || pos.len() > 2u64 {
+            fail make_error(.InvalidOperation, "filter 'batch' takes 1 or 2 positional arguments")
+        }
+        let count_i = val_to_i64_arg(pos[0], "linecount")?
+        if count_i <= 0i64 {
+            fail make_error(.InvalidOperation, "count cannot be 0 or negative")
+        }
+        let count: u64 = count_i.to_u64()
+        let fill: Option<Value> = if pos.len() == 2u64 { .Some(pos[1].clone()) } else { .None }
+        let items = val_to_iter_vec(val, st.namespaces.view_of(), undef)?
+        let out: Vec<Value> = []
+        let chunk: Vec<Value> = []
+        for item in items {
+            if chunk.len() == count {
+                out.push(.Seq(move chunk))
+                chunk = []
+            }
+            chunk.push(item.clone())
+        }
+        if !chunk.is_empty() {
+            if fill is .Some(filler) {
+                while chunk.len() < count {
+                    chunk.push(filler.clone())
+                }
+            }
+            out.push(.Seq(move chunk))
+        }
+        .Seq(move out)
+    } else if name == "slice" {
+        if !kwargs.is_empty() || pos.len() < 1u64 || pos.len() > 2u64 {
+            fail make_error(.InvalidOperation, "filter 'slice' takes 1 or 2 positional arguments")
+        }
+        let count_i = val_to_i64_arg(pos[0], "slices")?
+        if count_i <= 0i64 {
+            fail make_error(.InvalidOperation, "count cannot be 0 or negative")
+        }
+        let count: u64 = count_i.to_u64()
+        let fill: Option<Value> = if pos.len() == 2u64 { .Some(pos[1].clone()) } else { .None }
+        let items = val_to_iter_vec(val, st.namespaces.view_of(), undef)?
+        let total: u64 = items.len()
+        let per_slice: u64 = total / count
+        let with_extra: u64 = total % count
+        let offset: u64 = 0u64
+        let out: Vec<Value> = Vec.with_capacity(count)
+        for s_idx in 0u64..count {
+            let start: u64 = offset + s_idx * per_slice
+            if s_idx < with_extra {
+                offset += 1u64
+            }
+            let end: u64 = offset + (s_idx + 1u64) * per_slice
+            let grp: Vec<Value> = []
+            for k in start..end {
+                grp.push(items[k].clone())
+            }
+            if fill is .Some(filler) && s_idx >= with_extra {
+                grp.push(filler.clone())
+            }
+            out.push(.Seq(move grp))
+        }
+        .Seq(move out)
+    } else if name == "list" {
+        check_no_args(name, pos, kwargs)?
+        let items = val_to_iter_vec(val, st.namespaces.view_of(), undef)?
+        .Seq(move items)
+    } else if name == "items" {
+        check_no_args(name, pos, kwargs)?
+        if val.is_undefined() {
+            assert_not_strict_undef(val, undef)?
+            return .Seq([])
+        }
+        match val {
+            .Map(entries) => {
+                let out: Vec<Value> = Vec.with_capacity(entries.len())
+                for e in entries {
+                    let pair: Vec<Value> = []
+                    pair.push(.Str(e.key.clone()))
+                    pair.push(e.value.clone())
+                    out.push(.Seq(move pair))
+                }
+                .Seq(move out)
+            },
+            .Namespace(id) => {
+                let out: Vec<Value> = []
+                if id < st.namespaces.len() {
+                    for e in st.namespaces[id].entries {
+                        let pair: Vec<Value> = []
+                        pair.push(.Str(e.key.clone()))
+                        pair.push(e.value.clone())
+                        out.push(.Seq(move pair))
+                    }
+                }
+                .Seq(move out)
+            },
+            _ => fail make_error(.InvalidOperation, "cannot get items of non-map (${val.kind().name()})"),
+        }
+    } else if name == "dictsort" {
+        kwarg_check_allowed(name, kwargs, ["case_sensitive", "by", "reverse"])?
+        if pos.len() > 3u64 {
+            fail make_error(.TooManyArguments, "filter 'dictsort' takes at most 3 positional arguments")
+        }
+        let case_sensitive: bool = if pos.len() >= 1u64 {
+            val_to_bool_arg(pos[0], "case_sensitive")?
+        } else if kwarg_get(kwargs, "case_sensitive") is .Some(v) {
+            val_to_bool_arg(v, "case_sensitive")?
+        } else {
+            false
+        }
+        let by: str = if pos.len() >= 2u64 {
+            match pos[1].as_str() {
+                .Some(s) => s,
+                .None => fail make_error(.InvalidOperation, "dictsort 'by' must be 'key' or 'value'"),
+            }
+        } else if kwarg_get(kwargs, "by") is .Some(v) {
+            match v.as_str() {
+                .Some(s) => s,
+                .None => fail make_error(.InvalidOperation, "dictsort 'by' must be 'key' or 'value'"),
+            }
+        } else {
+            "key"
+        }
+        if by != "key" && by != "value" {
+            fail make_error(.InvalidOperation, "dictsort 'by' must be 'key' or 'value'")
+        }
+        let reverse: bool = if pos.len() >= 3u64 {
+            val_to_bool_arg(pos[2], "reverse")?
+        } else if kwarg_get(kwargs, "reverse") is .Some(v) {
+            val_to_bool_arg(v, "reverse")?
+        } else {
+            false
+        }
+        let entries: Vec<MapEntry> = match val {
+            .Map(es) => es.clone(),
+            .Namespace(id) => if id < st.namespaces.len() { st.namespaces[id].entries.clone() } else { [] },
+            .Undefined | .SilentUndefined => {
+                assert_not_strict_undef(val, undef)?
+                []
+            },
+            _ => fail make_error(.InvalidOperation, "cannot dictsort non-map (${val.kind().name()})"),
+        }
+        let keyed: Vec<KeyedItem> = Vec.with_capacity(entries.len())
+        for e in entries {
+            let pair: Vec<Value> = []
+            pair.push(.Str(e.key.clone()))
+            pair.push(e.value.clone())
+            let sort_k: Value = if by == "value" { e.value.clone() } else { .Str(e.key.clone()) }
+            keyed.push(KeyedItem { key: move sort_k, item: .Seq(move pair) })
+        }
+        sort_keyed_items(mut keyed, case_sensitive, reverse)
+        let out: Vec<Value> = Vec.with_capacity(keyed.len())
+        for ki in move keyed {
+            out.push(move ki.item)
+        }
+        .Seq(move out)
+    } else if name == "indent" {
+        filter_indent(val, pos, kwargs, undef)?
+    } else if name == "select" {
+        filter_select_or_reject(mut st, false, val, .None, pos, kwargs)?
+    } else if name == "reject" {
+        filter_select_or_reject(mut st, true, val, .None, pos, kwargs)?
+    } else if name == "selectattr" {
+        if pos.is_empty() {
+            fail make_error(.MissingArgument, "filter 'selectattr' requires attribute name")
+        }
+        let .Some(attr) = pos[0].as_str() else {
+            fail make_error(.InvalidOperation, "selectattr attribute name must be a string")
+        }
+        let rest: Vec<Value> = []
+        for i in 1u64..pos.len() { rest.push(pos[i].clone()) }
+        filter_select_or_reject(mut st, false, val, .Some(attr), rest.view_of(), kwargs)?
+    } else if name == "rejectattr" {
+        if pos.is_empty() {
+            fail make_error(.MissingArgument, "filter 'rejectattr' requires attribute name")
+        }
+        let .Some(attr) = pos[0].as_str() else {
+            fail make_error(.InvalidOperation, "rejectattr attribute name must be a string")
+        }
+        let rest: Vec<Value> = []
+        for i in 1u64..pos.len() { rest.push(pos[i].clone()) }
+        filter_select_or_reject(mut st, true, val, .Some(attr), rest.view_of(), kwargs)?
+    } else if name == "map" {
+        let items = val_to_iter_vec(val, st.namespaces.view_of(), undef)?
+        if kwarg_get(kwargs, "attribute") is .Some(attr_val) {
+            kwarg_check_allowed(name, kwargs, ["attribute", "default"])?
+            if !pos.is_empty() {
+                fail make_error(.TooManyArguments, "filter 'map' with attribute takes no positional arguments")
+            }
+            let default_v: Value = kwarg_get(kwargs, "default") ?? .Undefined
+            let out: Vec<Value> = Vec.with_capacity(items.len())
+            for item in items {
+                let sub: Value = match attr_val.as_str_view() {
+                    .Some(path) => val_get_path(item, path, st.namespaces.view_of()),
+                    .None => val_get_item(item, attr_val, st.namespaces.view_of(), undef)?,
+                }
+                if sub.is_undefined() {
+                    out.push(default_v.clone())
+                } else {
+                    out.push(move sub)
+                }
+            }
+            .Seq(move out)
+        } else {
+            if pos.is_empty() {
+                fail make_error(.MissingArgument, "filter 'map' requires a filter name or 'attribute' keyword")
+            }
+            let .Some(fn_name) = pos[0].as_str() else {
+                fail make_error(.InvalidOperation, "filter name must be a string")
+            }
+            let f_args: Vec<Value> = []
+            for i in 1u64..pos.len() { f_args.push(pos[i].clone()) }
+            let out: Vec<Value> = Vec.with_capacity(items.len())
+            for item in items {
+                let mapped = eval_builtin_filter(mut st, fn_name, item, f_args.view_of(), kwargs)?
+                out.push(move mapped)
+            }
+            .Seq(move out)
+        }
+    } else if name == "attr" {
+        if !kwargs.is_empty() || pos.len() != 1u64 {
+            fail make_error(.InvalidOperation, "filter 'attr' requires exactly 1 positional argument")
+        }
+        match pos[0].as_str_view() {
+            .Some(key) => val_get_attr(val, key, st.namespaces.view_of(), undef)?,
+            .None => val_get_item(val, pos[0], st.namespaces.view_of(), undef)?,
+        }
+    } else if name == "urlencode" {
+        check_no_args(name, pos, kwargs)?
+        match val {
+            .None | .Undefined | .SilentUndefined => .Str(""),
+            .Map(entries) => {
+                let out: str = ""
+                let first: bool = true
+                for e in entries {
+                    if e.value.is_none() || e.value.is_undefined() { continue }
+                    if !first { out.push_byte('&') }
+                    first = false
+                    out.push(url_encode_str(e.key))
+                    out.push_byte('=')
+                    out.push(url_encode_str(e.value.to_display_str()))
+                }
+                .Str(out)
+            },
+            .Namespace(id) => {
+                let out: str = ""
+                let first: bool = true
+                if id < st.namespaces.len() {
+                    for e in st.namespaces[id].entries {
+                        if e.value.is_none() || e.value.is_undefined() { continue }
+                        if !first { out.push_byte('&') }
+                        first = false
+                        out.push(url_encode_str(e.key))
+                        out.push_byte('=')
+                        out.push(url_encode_str(e.value.to_display_str()))
+                    }
+                }
+                .Str(out)
+            },
+            _ => .Str(url_encode_str(val.to_display_str())),
+        }
+    } else if name == "string" {
+        check_no_args(name, pos, kwargs)?
+        assert_not_strict_undef(val, undef)?
+        if val.is_str() { val.clone() } else { .Str(val.to_display_str()) }
+    } else if name == "bool" {
+        check_no_args(name, pos, kwargs)?
+        .Bool(val_is_true_checked(val, undef)?)
+    } else if name == "min" || name == "max" {
+        kwarg_check_allowed(name, kwargs, ["case_sensitive", "attribute"])?
+        if pos.len() > 2u64 {
+            fail make_error(.TooManyArguments, "filter '$name' takes at most 2 positional arguments")
+        }
+        let case_sensitive: bool = if pos.len() >= 1u64 {
+            val_to_bool_arg(pos[0], "case_sensitive")?
+        } else if kwarg_get(kwargs, "case_sensitive") is .Some(v) {
+            val_to_bool_arg(v, "case_sensitive")?
+        } else {
+            false
+        }
+        let attr_opt: Option<str> = if pos.len() >= 2u64 && !pos[1].is_none() {
+            pos[1].as_str()
+        } else if kwarg_get(kwargs, "attribute") is .Some(v) && !v.is_none() {
+            v.as_str()
+        } else {
+            .None
+        }
+        let items = val_to_iter_vec(val, st.namespaces.view_of(), undef)?
+        if items.is_empty() { return .Undefined }
+        let want_max: bool = name == "max"
+        let best_item: Value = items[0].clone()
+        let best_key: Value = match attr_opt {
+            .Some(attr) => val_get_path(best_item, attr, st.namespaces.view_of()),
+            .None => best_item.clone(),
+        }
+        for i in 1u64..items.len() {
+            let cur_key: Value = match attr_opt {
+                .Some(attr) => val_get_path(items[i], attr, st.namespaces.view_of()),
+                .None => items[i].clone(),
+            }
+            let ord = cmp_val_case(cur_key, best_key, case_sensitive, false)
+            let better: bool = if want_max { ord is .Greater } else { ord is .Less }
+            if better {
+                best_key = move cur_key
+                best_item = items[i].clone()
+            }
+        }
+        best_item
+    } else if name == "sum" {
+        kwarg_check_allowed(name, kwargs, ["attribute", "start"])?
+        if pos.len() > 2u64 {
+            fail make_error(.TooManyArguments, "filter 'sum' takes at most 2 positional arguments")
+        }
+        let attr_opt: Option<str> = if pos.len() >= 1u64 && !pos[0].is_none() {
+            pos[0].as_str()
+        } else if kwarg_get(kwargs, "attribute") is .Some(v) && !v.is_none() {
+            v.as_str()
+        } else {
+            .None
+        }
+        let acc: Value = if pos.len() >= 2u64 {
+            pos[1].clone()
+        } else if kwarg_get(kwargs, "start") is .Some(v) {
+            v
+        } else {
+            .Int(0i64)
+        }
+        let items = val_to_iter_vec(val, st.namespaces.view_of(), undef)?
+        for item in items {
+            let v: Value = match attr_opt {
+                .Some(attr) => val_get_path(item, attr, st.namespaces.view_of()),
+                .None => item.clone(),
+            }
+            acc = op_add(acc, v, st.auto_escape, undef)?
+        }
+        acc
+    } else if name == "groupby" {
+        kwarg_check_allowed(name, kwargs, ["attribute", "default", "case_sensitive"])?
+        let attr_opt: Option<str> = if pos.len() >= 1u64 {
+            pos[0].as_str()
+        } else if kwarg_get(kwargs, "attribute") is .Some(v) {
+            v.as_str()
+        } else {
+            .None
+        }
+        let .Some(attr) = attr_opt else {
+            fail make_error(.MissingArgument, "filter 'groupby' requires an attribute name")
+        }
+        let default_v: Value = kwarg_get(kwargs, "default") ?? .Undefined
+        let case_sensitive: bool = if kwarg_get(kwargs, "case_sensitive") is .Some(v) {
+            val_to_bool_arg(v, "case_sensitive")?
+        } else {
+            false
+        }
+        let items = val_to_iter_vec(val, st.namespaces.view_of(), undef)?
+        let keyed: Vec<KeyedItem> = Vec.with_capacity(items.len())
+        for item in items {
+            let k = val_get_path(item, attr, st.namespaces.view_of())
+            let eff_k = if k.is_undefined() { default_v.clone() } else { k }
+            keyed.push(KeyedItem { key: move eff_k, item: item.clone() })
+        }
+        sort_keyed_items(mut keyed, case_sensitive, false)
+        let groups: Vec<Value> = []
+        let i: u64 = 0u64
+        while i < keyed.len() {
+            let grp_key = keyed[i].key.clone()
+            let grp_items: Vec<Value> = []
+            grp_items.push(keyed[i].item.clone())
+            i += 1u64
+            while i < keyed.len()
+                && cmp_val_case(grp_key, keyed[i].key, case_sensitive, false) is .Equal
+            {
+                grp_items.push(keyed[i].item.clone())
+                i += 1u64
+            }
+            let mb = Value.map()
+            mb.set("grouper", move grp_key)
+            mb.set("list", .Seq(move grp_items))
+            groups.push(mb.finish())
+        }
+        .Seq(move groups)
+    } else if name == "chain" {
+        if !kwargs.is_empty() {
+            fail make_error(.TooManyArguments, "filter 'chain' does not accept keyword arguments")
+        }
+        let out = val_to_iter_vec(val, st.namespaces.view_of(), undef)?
+        for other in pos {
+            let more = val_to_iter_vec(other, st.namespaces.view_of(), undef)?
+            for item in move more {
+                out.push(move item)
+            }
+        }
+        .Seq(move out)
+    } else if name == "zip" {
+        if !kwargs.is_empty() {
+            fail make_error(.TooManyArguments, "filter 'zip' does not accept keyword arguments")
+        }
+        let seqs: Vec<Vec<Value>> = []
+        let first_s = val_to_iter_vec(val, st.namespaces.view_of(), undef)?
+        let min_len: u64 = first_s.len()
+        seqs.push(move first_s)
+        for other in pos {
+            let s = val_to_iter_vec(other, st.namespaces.view_of(), undef)?
+            if s.len() < min_len { min_len = s.len() }
+            seqs.push(move s)
+        }
+        let out: Vec<Value> = Vec.with_capacity(min_len)
+        for idx in 0u64..min_len {
+            let tup: Vec<Value> = Vec.with_capacity(seqs.len())
+            for s_idx in 0u64..seqs.len() {
+                tup.push(seqs[s_idx][idx].clone())
+            }
+            out.push(.Seq(move tup))
+        }
+        .Seq(move out)
+    } else if name == "pprint" {
+        check_no_args(name, pos, kwargs)?
+        .Str(val.to_repr_str())
+    } else {
+        fail make_error(.UnknownFilter, "unknown filter '$name'")
+    }
+}

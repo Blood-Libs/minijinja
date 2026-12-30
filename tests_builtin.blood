@@ -1,0 +1,246 @@
+/// Built-in Jinja2 / MiniJinja test predicates (`is defined`, `is even`, `is startingwith`, etc.).
+namespace minijinja
+
+/// Return true if `name` is a registered built-in test name.
+pub fn is_builtin_test(name: str) -> bool {
+    name == "defined" || name == "undefined" || name == "none"
+        || name == "boolean" || name == "integer" || name == "float"
+        || name == "number" || name == "string" || name == "sequence"
+        || name == "mapping" || name == "iterable" || name == "even"
+        || name == "odd" || name == "divisibleby" || name == "in"
+        || name == "eq" || name == "equalto" || name == "=="
+        || name == "ne" || name == "!=" || name == "lt"
+        || name == "lessthan" || name == "<" || name == "le" || name == "<="
+        || name == "gt" || name == "greaterthan" || name == ">"
+        || name == "ge" || name == ">=" || name == "startingwith"
+        || name == "endingwith" || name == "lower" || name == "upper"
+        || name == "true" || name == "false" || name == "escaped"
+        || name == "safe" || name == "filter" || name == "test"
+        || name == "sameas"
+}
+
+priv fn check_test_no_extra_args(name: str, pos: [Value], kwargs: [KwargEntry], expected: u64) fails { Error } {
+    if !kwargs.is_empty() {
+        fail make_error(.TooManyArguments, "test '$name' does not accept keyword arguments")
+    }
+    if pos.len() > expected {
+        fail make_error(.TooManyArguments, "test '$name' takes at most $expected argument(s)")
+    }
+    if pos.len() < expected {
+        fail make_error(.MissingArgument, "test '$name' requires $expected argument(s)")
+    }
+}
+
+priv fn test_int_is_odd(v: Value) -> Option<bool> {
+    match v {
+        .Int(n) => .Some((n % 2i64) != 0i64),
+        .Bool(b) => .Some(b),
+        .Float(x) => {
+            if std.f64.is_finite(x) && std.f64.trunc(x) == x {
+                let rem = x - std.f64.floor(x / 2.0f64) * 2.0f64
+                .Some(rem != 0.0f64)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn test_str_is_lower(v: Value) -> bool {
+    let .Some(s) = v.as_str_view() else { return false }
+    if s.is_empty() { return false }
+    let has_cased: bool = false
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let dec = std.text.decode_char(s, i)
+        let ch: view str = s[i..i + dec.len]
+        let lo = std.text.lower(ch)
+        let hi = std.text.upper(ch)
+        if lo != hi {
+            if ch != lo {
+                return false
+            }
+            has_cased = true
+        }
+        i += dec.len
+    }
+    has_cased
+}
+
+priv fn test_str_is_upper(v: Value) -> bool {
+    let .Some(s) = v.as_str_view() else { return false }
+    if s.is_empty() { return false }
+    let has_cased: bool = false
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let dec = std.text.decode_char(s, i)
+        let ch: view str = s[i..i + dec.len]
+        let lo = std.text.lower(ch)
+        let hi = std.text.upper(ch)
+        if lo != hi {
+            if ch != hi {
+                return false
+            }
+            has_cased = true
+        }
+        i += dec.len
+    }
+    has_cased
+}
+
+/// Evaluate a built-in Jinja2 / MiniJinja test predicate.
+priv fn eval_builtin_test(
+    name: str,
+    val: Value,
+    pos: [Value],
+    kwargs: [KwargEntry],
+    namespaces: [NamespaceObj],
+    undef: UndefinedBehavior,
+) -> bool fails { Error } {
+    if name == "defined" {
+        check_test_no_extra_args(name, pos, kwargs, 0u64)?
+        !val.is_undefined()
+    } else if name == "undefined" {
+        check_test_no_extra_args(name, pos, kwargs, 0u64)?
+        val.is_undefined()
+    } else if name == "none" {
+        check_test_no_extra_args(name, pos, kwargs, 0u64)?
+        val.is_none()
+    } else if name == "boolean" {
+        check_test_no_extra_args(name, pos, kwargs, 0u64)?
+        val.is_bool()
+    } else if name == "integer" {
+        check_test_no_extra_args(name, pos, kwargs, 0u64)?
+        val.is_int()
+    } else if name == "float" {
+        check_test_no_extra_args(name, pos, kwargs, 0u64)?
+        val.is_float()
+    } else if name == "number" {
+        check_test_no_extra_args(name, pos, kwargs, 0u64)?
+        val.is_number()
+    } else if name == "string" {
+        check_test_no_extra_args(name, pos, kwargs, 0u64)?
+        val.is_str()
+    } else if name == "sequence" {
+        check_test_no_extra_args(name, pos, kwargs, 0u64)?
+        val.is_undefined() || val.is_seq()
+    } else if name == "mapping" {
+        check_test_no_extra_args(name, pos, kwargs, 0u64)?
+        val.is_map()
+    } else if name == "iterable" {
+        check_test_no_extra_args(name, pos, kwargs, 0u64)?
+        val.is_undefined() || val.is_seq() || val.is_map() || val.is_str()
+    } else if name == "even" {
+        check_test_no_extra_args(name, pos, kwargs, 0u64)?
+        match test_int_is_odd(val) {
+            .Some(is_odd) => !is_odd,
+            .None => false,
+        }
+    } else if name == "odd" {
+        check_test_no_extra_args(name, pos, kwargs, 0u64)?
+        match test_int_is_odd(val) {
+            .Some(is_odd) => is_odd,
+            .None => false,
+        }
+    } else if name == "divisibleby" {
+        check_test_no_extra_args(name, pos, kwargs, 1u64)?
+        let other = pos[0]
+        if val.is_number() && other.is_number() {
+            let rem = op_rem(val, other)?
+            match rem {
+                .Int(r) => r == 0i64,
+                .Float(r) => r == 0.0f64,
+                _ => false,
+            }
+        } else {
+            false
+        }
+    } else if name == "in" {
+        check_test_no_extra_args(name, pos, kwargs, 1u64)?
+        op_contains(val, pos[0], namespaces, undef)?
+    } else if name == "eq" || name == "equalto" || name == "==" {
+        check_test_no_extra_args(name, pos, kwargs, 1u64)?
+        val_eq(val, pos[0])
+    } else if name == "ne" || name == "!=" {
+        check_test_no_extra_args(name, pos, kwargs, 1u64)?
+        !val_eq(val, pos[0])
+    } else if name == "lt" || name == "lessthan" || name == "<" {
+        check_test_no_extra_args(name, pos, kwargs, 1u64)?
+        val_cmp(val, pos[0]) is .Less
+    } else if name == "le" || name == "<=" {
+        check_test_no_extra_args(name, pos, kwargs, 1u64)?
+        val_cmp(val, pos[0]) is .Less | .Equal
+    } else if name == "gt" || name == "greaterthan" || name == ">" {
+        check_test_no_extra_args(name, pos, kwargs, 1u64)?
+        val_cmp(val, pos[0]) is .Greater
+    } else if name == "ge" || name == ">=" {
+        check_test_no_extra_args(name, pos, kwargs, 1u64)?
+        val_cmp(val, pos[0]) is .Greater | .Equal
+    } else if name == "startingwith" {
+        check_test_no_extra_args(name, pos, kwargs, 1u64)?
+        assert_not_strict_undef(val, undef)?
+        assert_not_strict_undef(pos[0], undef)?
+        let s = val.to_display_str()
+        let pfx = pos[0].to_display_str()
+        s.starts_with(pfx)
+    } else if name == "endingwith" {
+        check_test_no_extra_args(name, pos, kwargs, 1u64)?
+        assert_not_strict_undef(val, undef)?
+        assert_not_strict_undef(pos[0], undef)?
+        let s = val.to_display_str()
+        let sfx = pos[0].to_display_str()
+        s.ends_with(sfx)
+    } else if name == "lower" {
+        check_test_no_extra_args(name, pos, kwargs, 0u64)?
+        test_str_is_lower(val)
+    } else if name == "upper" {
+        check_test_no_extra_args(name, pos, kwargs, 0u64)?
+        test_str_is_upper(val)
+    } else if name == "true" {
+        check_test_no_extra_args(name, pos, kwargs, 0u64)?
+        match val {
+            .Bool(b) => b,
+            _ => false,
+        }
+    } else if name == "false" {
+        check_test_no_extra_args(name, pos, kwargs, 0u64)?
+        match val {
+            .Bool(b) => !b,
+            _ => false,
+        }
+    } else if name == "escaped" || name == "safe" {
+        check_test_no_extra_args(name, pos, kwargs, 0u64)?
+        val.is_safe()
+    } else if name == "filter" {
+        check_test_no_extra_args(name, pos, kwargs, 0u64)?
+        match val.as_str_view() {
+            .Some(fn_name) => is_builtin_filter(fn_name),
+            .None => false,
+        }
+    } else if name == "test" {
+        check_test_no_extra_args(name, pos, kwargs, 0u64)?
+        match val.as_str_view() {
+            .Some(t_name) => is_builtin_test(t_name),
+            .None => false,
+        }
+    } else if name == "sameas" {
+        check_test_no_extra_args(name, pos, kwargs, 1u64)?
+        let other = pos[0]
+        match (val, other) {
+            (.None, .None) => true,
+            (.Undefined | .SilentUndefined, .Undefined | .SilentUndefined) => true,
+            (.Bool(a), .Bool(b)) => a == b,
+            (.Int(a), .Int(b)) => a == b,
+            (.Float(a), .Float(b)) => a == b,
+            (.Str(a) | .SafeStr(a), .Str(b) | .SafeStr(b)) => a == b,
+            (.Namespace(a), .Namespace(b)) => a == b,
+            (.Macro(a), .Macro(b)) => a == b,
+            _ => false,
+        }
+    } else {
+        fail make_error(.UnknownTest, "unknown test '$name'")
+    }
+}

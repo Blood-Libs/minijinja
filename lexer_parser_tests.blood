@@ -1,0 +1,159 @@
+/// Tests for the lexer, whitespace control, raw blocks, literals, custom syntax, and parser errors.
+namespace minijinja
+
+test "lexer basic template and comments" {
+    let ctx = Value.map()
+    ctx.set_str("name", "Blood")
+    let out = render_str("Hello {# hidden comment #}{{ name }}!", ctx.finish())?
+    assert out == "Hello Blood!"
+}
+
+test "lexer whitespace control dashes and plus" {
+    let ctx = Value.empty_map()
+    assert render_str("a   {{- 'x' -}}   b", ctx)? == "axb"
+    assert render_str("a\n  {%- if true -%}\n  hi\n  {%- endif -%}\nb", ctx)? == "ahib"
+    assert render_str("a  {#- comment -#}  b", ctx)? == "ab"
+    assert render_str("a  {{- 'x' }}  b", ctx)? == "ax  b"
+    assert render_str("a  {{ 'x' -}}  b", ctx)? == "a  xb"
+}
+
+test "lexer trim_blocks lstrip_blocks keep_trailing_newline" {
+    let env = Environment.new()
+    env.set_trim_blocks(true)
+    env.set_lstrip_blocks(true)
+    let tpl = "<div>\n    {% if true %}\n        yay\n    {% endif %}\n</div>\n"
+    let out = provide { TemplateLoader.Empty } { env.render_str(tpl, Value.empty_map())? }
+    assert out == "<div>\n        yay\n</div>"
+
+    env.set_keep_trailing_newline(true)
+    let out2 = provide { TemplateLoader.Empty } { env.render_str("hello\n", Value.empty_map())? }
+    assert out2 == "hello\n"
+
+    // `+` overrides trim_blocks / lstrip_blocks
+    let out3 = provide { TemplateLoader.Empty } {
+        env.render_str("  {%+ if true +%}\nhi\n  {%+ endif +%}\n", Value.empty_map())?
+    }
+    assert out3 == "  \nhi\n  \n"
+}
+
+test "lexer raw block preserves jinja syntax and supports whitespace control" {
+    let ctx = Value.empty_map()
+    let out = render_str("{% raw %}{{ not_eval }} {% if x %}{% endraw %}", ctx)?
+    assert out == "{{ not_eval }} {% if x %}"
+
+    let out2 = render_str("A  {%- raw -%}  {{ x }}  {%- endraw -%}  B", ctx)?
+    assert out2 == "A{{ x }}B"
+}
+
+test "lexer string escapes and adjacent string concatenation" {
+    let ctx = Value.empty_map()
+    assert render_str("{{ 'a\\nb\\tc' }}", ctx)? == "a\nb\tc"
+    assert render_str("{{ \"quote:\\\" slash:\\\\ hex:\\x41 uni:\\u0042\" }}", ctx)? == "quote:\" slash:\\ hex:A uni:B"
+    assert render_str("{{ '\\uD83D\\uDE00' }}", ctx)? == "😀"
+    assert render_str("{{ 'hello ' 'world' \"!\" }}", ctx)? == "hello world!"
+    assert render_str("{{ '\\101' }}", ctx)? == "A"
+    // Unknown escape preserves backslash like MiniJinja
+    assert render_str("{{ '\\z' }}", ctx)? == "\\z"
+}
+
+test "lexer number literals dec hex oct bin float sci and underscores" {
+    let ctx = Value.empty_map()
+    assert render_str("{{ 1_000_000 }}", ctx)? == "1000000"
+    assert render_str("{{ 0x10 + 0o10 + 0b10 }}", ctx)? == "26"
+    assert render_str("{{ 1.0 + 0 }}", ctx)? == "1.0"
+    assert render_str("{{ 42. + 0 }}", ctx)? == "42.0"
+    assert render_str("{{ 1.e5 }}", ctx)? == "100000.0"
+    assert render_str("{{ 1.E5 }}", ctx)? == "100000.0"
+    assert render_str("{{ 1.e+5 }}", ctx)? == "100000.0"
+    assert render_str("{{ 1.E-3 }}", ctx)? == "0.001"
+    assert render_str("{{ 1.4+1E-1 }}", ctx)? == "1.5"
+    assert render_str("{{ 1.0E0+1.0 }}", ctx)? == "2.0"
+}
+
+test "lexer nested braces inside variable block" {
+    let ctx = Value.empty_map()
+    assert render_str("{{ {'a': {'b': 1}}.a.b }}", ctx)? == "1"
+}
+
+test "lexer custom delimiters" {
+    let env = Environment.new()
+    env.set_syntax(SyntaxConfig {
+        block_start: "<%",
+        block_end: "%>",
+        variable_start: "<<",
+        variable_end: ">>",
+        comment_start: "<#",
+        comment_end: "#>",
+    })?
+    let mb = Value.map()
+    mb.set_str("x", "world")
+    let out = provide { TemplateLoader.Empty } {
+        env.render_str("<# c #><% if true %>hi << x >><% endif %>", mb.finish())?
+    }
+    assert out == "hi world"
+}
+
+test "parser dotted integer chain upstream fixture" {
+    let ctx = Value.from_json_str(
+        "{\"grid\": [[0, 1], [2, 3]], \"cube\": [[[0, 1], [2, 3]], [[4, 5], [6, 7]]], \"rows\": [{\"cells\": [\"a\", \"b\"]}]}"
+    )?
+    let tpl = "one-zero: {{ grid.1.0 }}\nzero-one: {{ grid.0.1 }}\nthree levels: {{ cube.1.0.1 }}\nmixed: {{ grid[1].0 }}|{{ grid.1[0] }}\nattr: {{ rows.0.cells.1 }}\nexpr: {{ grid.1.1 + grid.0.1 }}\nfloat: {{ 1.5 + grid.1.0 }}"
+    let out = render_str(tpl, ctx)?
+    assert out == "one-zero: 2\nzero-one: 1\nthree levels: 5\nmixed: 2|2\nattr: b\nexpr: 4\nfloat: 3.5"
+}
+
+test "parser operator precedence and ternary" {
+    let ctx = Value.empty_map()
+    assert render_str("{{ 2 + 3 * 4 }}", ctx)? == "14"
+    assert render_str("{{ (2 + 3) * 4 }}", ctx)? == "20"
+    assert render_str("{{ 2 ** 3 * 2 }}", ctx)? == "16"
+    assert render_str("{{ -2 + 5 }}", ctx)? == "3"
+    assert render_str("{{ not false and true }}", ctx)? == "True"
+    assert render_str("{{ false or true and false }}", ctx)? == "False"
+    assert render_str("{{ 'yes' if 1 < 2 else 'no' }}", ctx)? == "yes"
+    assert render_str("{{ 'a' if false else 'b' if true else 'c' }}", ctx)? == "b"
+    assert render_str("<{{ 'only' if false }}>", ctx)? == "<>"
+}
+
+test "parser typed syntax errors" {
+    let ctx = Value.empty_map()
+    let e1 = try { let _ = render_str("{{ 1_ }}", ctx)?; ErrorKind.InvalidOperation } catch { e => e.kind }
+    assert e1 == ErrorKind.SyntaxError
+
+    let e2 = try { let _ = render_str("{# unclosed", ctx)?; ErrorKind.InvalidOperation } catch { e => e.kind }
+    assert e2 == ErrorKind.SyntaxError
+
+    let e3 = try { let _ = render_str("{% raw %}unclosed", ctx)?; ErrorKind.InvalidOperation } catch { e => e.kind }
+    assert e3 == ErrorKind.SyntaxError
+
+    let e4 = try { let _ = render_str("{% block a %}{% endblock %}{% block a %}{% endblock %}", ctx)?; ErrorKind.InvalidOperation } catch { e => e.kind }
+    assert e4 == ErrorKind.SyntaxError
+
+    let e5 = try { let _ = render_str("{% macro m() %}{% block a %}{% endblock %}{% endmacro %}", ctx)?; ErrorKind.InvalidOperation } catch { e => e.kind }
+    assert e5 == ErrorKind.SyntaxError
+
+    let e6 = try { let _ = render_str("{% macro m(a, a) %}{% endmacro %}", ctx)?; ErrorKind.InvalidOperation } catch { e => e.kind }
+    assert e6 == ErrorKind.SyntaxError
+
+    let e7 = try { let _ = render_str("{% from 'x' import _priv %}", ctx)?; ErrorKind.InvalidOperation } catch { e => e.kind }
+    assert e7 == ErrorKind.SyntaxError
+
+    let e8 = try { let _ = render_str("{% set loop = 1 %}", ctx)?; ErrorKind.InvalidOperation } catch { e => e.kind }
+    assert e8 == ErrorKind.SyntaxError
+
+    let e9 = try { let _ = render_str("{% block foo %}{% endblock bar %}", ctx)?; ErrorKind.InvalidOperation } catch { e => e.kind }
+    assert e9 == ErrorKind.SyntaxError
+
+    let e10 = try { let _ = render_str("{% break %}", ctx)?; ErrorKind.InvalidOperation } catch { e => e.kind }
+    assert e10 == ErrorKind.SyntaxError
+
+    let e11 = try { let _ = render_str("{{ 'bad\\u12' }}", ctx)?; ErrorKind.InvalidOperation } catch { e => e.kind }
+    assert e11 == ErrorKind.BadEscape
+
+    let env = Environment.new()
+    let e12 = try {
+        env.set_syntax(SyntaxConfig { block_start: "", block_end: "%}" })?
+        ErrorKind.InvalidOperation
+    } catch { e => e.kind }
+    assert e12 == ErrorKind.InvalidDelimiter
+}

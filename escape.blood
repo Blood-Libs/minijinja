@@ -1,0 +1,289 @@
+/// HTML escaping, JSON serialization (`tojson` and JSON auto-escaping), and URL percent-encoding.
+namespace minijinja
+
+/// Layout style for JSON serialization.
+@derive(Copy, Eq)
+pub enum JsonStyle {
+    /// No extra whitespace (`[1,2]`, `{"a":1}`). Used by `AutoEscape.Json`.
+    Compact
+    /// Space after separators (`[1, 2]`, `{"a": 1}`). Default for `|tojson`.
+    Spaced
+    /// Pretty-printed with `indent` spaces per nesting level.
+    Pretty(u64)
+}
+
+/// Escape `<`, `>`, `&`, `"`, `'`, and `/` for HTML/XML output (matches MiniJinja).
+pub fn html_escape(s: str) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let needs: bool = for i in 0..n {
+        let b: u8 = bs[i]
+        if b == '<' || b == '>' || b == '&' || b == '"' || b == '\'' || b == '/' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs {
+        return s.clone()
+    }
+    let out: str = std.text.with_capacity(n + 16)
+    let start: u64 = 0
+    for i in 0..n {
+        let b: u8 = bs[i]
+        if b == '<' {
+            if start < i { out.push(s[start..i]) }
+            out.push("&lt;")
+            start = i + 1
+        } else if b == '>' {
+            if start < i { out.push(s[start..i]) }
+            out.push("&gt;")
+            start = i + 1
+        } else if b == '&' {
+            if start < i { out.push(s[start..i]) }
+            out.push("&amp;")
+            start = i + 1
+        } else if b == '"' {
+            if start < i { out.push(s[start..i]) }
+            out.push("&quot;")
+            start = i + 1
+        } else if b == '\'' {
+            if start < i { out.push(s[start..i]) }
+            out.push("&#x27;")
+            start = i + 1
+        } else if b == '/' {
+            if start < i { out.push(s[start..i]) }
+            out.push("&#x2f;")
+            start = i + 1
+        }
+    }
+    if start < n {
+        out.push(s[start..n])
+    }
+    out
+}
+
+/// Default auto-escape mode derived from a template filename extension.
+///
+/// Ignores a trailing `.j2`, `.jinja2`, or `.jinja` suffix.
+/// - `.html`, `.htm`, `.xml` -> `AutoEscape.Html`
+/// - `.json`, `.json5`, `.js`, `.yaml`, `.yml` -> `AutoEscape.Json`
+/// - all others -> `AutoEscape.None`
+pub fn default_auto_escape(name: str) -> AutoEscape {
+    let base: view str = if name.ends_with(".jinja2") {
+        name[0..name.len() - 7]
+    } else if name.ends_with(".jinja") {
+        name[0..name.len() - 6]
+    } else if name.ends_with(".j2") {
+        name[0..name.len() - 3]
+    } else {
+        name
+    }
+    if base.ends_with(".html") || base.ends_with(".htm") || base.ends_with(".xml") {
+        .Html
+    } else if base.ends_with(".json")
+        || base.ends_with(".json5")
+        || base.ends_with(".js")
+        || base.ends_with(".yaml")
+        || base.ends_with(".yml")
+    {
+        .Json
+    } else {
+        .None
+    }
+}
+
+priv fn hex_digit_lower(n: u8) -> std.text.Ascii {
+    let d: u8 = n & 15u8
+    std.text.Ascii(if d < 10u8 { '0' + d } else { 'a' + (d - 10u8) })
+}
+
+priv fn hex_digit_upper(n: u8) -> std.text.Ascii {
+    let d: u8 = n & 15u8
+    std.text.Ascii(if d < 10u8 { '0' + d } else { 'A' + (d - 10u8) })
+}
+
+priv fn push_json_str(mut out: str, s: str, html_safe: bool) {
+    out.push_byte('"')
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let start: u64 = 0
+    for i in 0..n {
+        let b: u8 = bs[i]
+        let esc: bool = b < 0x20u8 || b == '"' || b == '\\'
+            || (html_safe && (b == '<' || b == '>' || b == '&' || b == '\''))
+        if esc {
+            if start < i {
+                out.push(s[start..i])
+            }
+            if b == '"' { out.push("\\\"") }
+            else if b == '\\' { out.push("\\\\") }
+            else if b == 0x08u8 { out.push("\\b") }
+            else if b == 0x0cu8 { out.push("\\f") }
+            else if b == '\n' { out.push("\\n") }
+            else if b == '\r' { out.push("\\r") }
+            else if b == '\t' { out.push("\\t") }
+            else {
+                out.push("\\u00")
+                out.push_ascii(hex_digit_lower(b >> 4u8))
+                out.push_ascii(hex_digit_lower(b & 0x0fu8))
+            }
+            start = i + 1
+        }
+    }
+    if start < n {
+        out.push(s[start..n])
+    }
+    out.push_byte('"')
+}
+
+priv fn push_spaces(mut out: str, count: u64) {
+    for _ in 0..count {
+        out.push_byte(' ')
+    }
+}
+
+priv fn push_json_value(
+    mut out: str,
+    v: Value,
+    style: JsonStyle,
+    html_safe: bool,
+    depth: u64,
+) fails { Error } {
+    if depth > 128 {
+        fail make_error(.BadSerialization, "JSON nesting depth exceeded")
+    }
+    match v {
+        .Undefined | .SilentUndefined | .None => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Int(n) => std.text.push_i64(mut out, n),
+        .Float(x) => {
+            if std.f64.is_finite(x) {
+                push_jinja_f64(mut out, x)
+            } else {
+                out.push("null")
+            }
+        },
+        .Str(s) | .SafeStr(s) => push_json_str(mut out, s, html_safe),
+        .Seq(items) => {
+            out.push_byte('[')
+            let n: u64 = items.len()
+            for i in 0..n {
+                match style {
+                    .Compact => if i > 0 { out.push_byte(',') },
+                    .Spaced => if i > 0 { out.push(", ") },
+                    .Pretty(ind) => {
+                        if i == 0 { out.push_byte('\n') } else { out.push(",\n") }
+                        push_spaces(mut out, ind * (depth + 1))
+                    },
+                }
+                push_json_value(mut out, items[i], style, html_safe, depth + 1)?
+            }
+            if n > 0 {
+                if style is .Pretty(ind) {
+                    out.push_byte('\n')
+                    push_spaces(mut out, ind * depth)
+                }
+            }
+            out.push_byte(']')
+        },
+        .Map(entries) => {
+            out.push_byte('{')
+            let n: u64 = entries.len()
+            for i in 0..n {
+                match style {
+                    .Compact => if i > 0 { out.push_byte(',') },
+                    .Spaced => if i > 0 { out.push(", ") },
+                    .Pretty(ind) => {
+                        if i == 0 { out.push_byte('\n') } else { out.push(",\n") }
+                        push_spaces(mut out, ind * (depth + 1))
+                    },
+                }
+                push_json_str(mut out, entries[i].key, html_safe)
+                match style {
+                    .Compact => out.push_byte(':'),
+                    .Spaced | .Pretty(_) => out.push(": "),
+                }
+                push_json_value(mut out, entries[i].value, style, html_safe, depth + 1)?
+            }
+            if n > 0 {
+                if style is .Pretty(ind) {
+                    out.push_byte('\n')
+                    push_spaces(mut out, ind * depth)
+                }
+            }
+            out.push_byte('}')
+        },
+        .Namespace(_) => push_json_str(mut out, "<namespace>", html_safe),
+        .Macro(_) => push_json_str(mut out, "<macro>", html_safe),
+    }
+}
+
+/// Encode `v` into a JSON string with configurable layout and optional HTML-safe escaping.
+pub fn json_encode_value(v: Value, style: JsonStyle, html_safe: bool) -> str fails { Error } {
+    let out: str = ""
+    push_json_value(mut out, v, style, html_safe, 0)?
+    out
+}
+
+/// Percent-encode a string following MiniJinja's `urlencode` rules (unreserved + `/`, `.`, `-`, `_`, `~`).
+pub fn url_encode_str(s: str) -> str {
+    let bs: [u8] = s
+    let out: str = std.text.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        if b < 128u8
+            && (std.text.is_ascii_alnum(b)
+                || b == '/' || b == '.' || b == '-' || b == '_' || b == '~')
+        {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_ascii(hex_digit_upper(b >> 4u8))
+            out.push_ascii(hex_digit_upper(b & 0x0fu8))
+        }
+    }
+    out
+}
+
+/// Write `v` into `out` honoring `mode` and `undef`.
+pub fn write_escaped(
+    mut out: str,
+    mode: AutoEscape,
+    v: Value,
+    undef: UndefinedBehavior,
+) fails { Error } {
+    if v is .Undefined {
+        if undef is .Strict | .SemiStrict {
+            fail make_error(.UndefinedError, "tried to use undefined value")
+        }
+        return
+    }
+    if v is .SilentUndefined {
+        return
+    }
+    if v is .SafeStr(s) {
+        out.push(s)
+        return
+    }
+    match mode {
+        .None => push_value_display(mut out, v),
+        .Html => {
+            match v {
+                .Int(n) => std.text.push_i64(mut out, n),
+                .Bool(b) => out.push(if b { "True" } else { "False" }),
+                .None => out.push("None"),
+                .Float(x) => push_jinja_f64(mut out, x),
+                .Str(s) => out.push(html_escape(s)),
+                _ => {
+                    let rendered = v.to_display_str()
+                    out.push(html_escape(rendered))
+                },
+            }
+        },
+        .Json => {
+            let encoded = json_encode_value(v, .Compact, false)?
+            out.push(encoded)
+        },
+    }
+}

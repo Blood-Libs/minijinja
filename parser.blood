@@ -1,0 +1,1245 @@
+/// Recursive-descent parser for Jinja2 / MiniJinja templates and standalone expressions.
+namespace minijinja
+
+priv const MAX_PARSE_DEPTH: u64 = 150u64
+
+priv struct Parser {
+    pub tokens: Vec<Token>
+    pub pos: u64
+    pub filename: str
+    pub in_macro: bool
+    pub in_loop: bool
+    pub blocks: Set<str>
+    pub depth: u64
+}
+
+priv fn is_reserved_assign_name(name: str) -> bool {
+    name == "true" || name == "True" || name == "false" || name == "False"
+        || name == "none" || name == "None" || name == "loop" || name == "self"
+}
+
+priv fn parser_last_span(p: Parser) -> Span {
+    if p.pos > 0u64 && p.pos <= p.tokens.len() {
+        p.tokens[p.pos - 1u64].span
+    } else if !p.tokens.is_empty() {
+        p.tokens[0].span
+    } else {
+        Span {}
+    }
+}
+
+priv fn parser_cur_span(p: Parser) -> Span {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos].span
+    } else {
+        parser_last_span(p)
+    }
+}
+
+priv fn expand_span(p: Parser, start: Span) -> Span {
+    let end = parser_last_span(p)
+    Span {
+        start_line: start.start_line,
+        start_col: start.start_col,
+        start_offset: start.start_offset,
+        end_line: end.end_line,
+        end_col: end.end_col,
+        end_offset: end.end_offset,
+    }
+}
+
+priv fn parse_err(p: Parser, detail: str) -> Error {
+    syntax_err_at(p.filename, parser_cur_span(p), detail)
+}
+
+priv fn unexpected_tok_err(p: Parser, expected: str) -> Error {
+    if p.pos < p.tokens.len() {
+        let got = token_kind_desc(p.tokens[p.pos].kind)
+        syntax_err_at(p.filename, p.tokens[p.pos].span, "unexpected $got, expected $expected")
+    } else {
+        syntax_err_at(p.filename, parser_last_span(p), "unexpected end of input, expected $expected")
+    }
+}
+
+priv fn peek_kind(p: Parser) -> Option<TokenKind> {
+    if p.pos < p.tokens.len() {
+        .Some(p.tokens[p.pos].kind)
+    } else {
+        .None
+    }
+}
+
+priv fn at_kind(p: Parser, k: TokenKind) -> bool {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].kind == k } else { false }
+}
+
+priv fn at_ident(p: Parser, kw: str) -> bool {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos].kind is .Ident && p.tokens[p.pos].text == kw
+    } else {
+        false
+    }
+}
+
+priv fn skip_kind(mut p: Parser, k: TokenKind) -> bool {
+    if at_kind(p, k) {
+        p.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn skip_ident(mut p: Parser, kw: str) -> bool {
+    if at_ident(p, kw) {
+        p.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn expect_kind(mut p: Parser, k: TokenKind, desc: str) -> Span fails { Error } {
+    if at_kind(p, k) {
+        let sp = p.tokens[p.pos].span
+        p.pos += 1u64
+        sp
+    } else {
+        fail unexpected_tok_err(p, desc)
+    }
+}
+
+priv fn expect_ident_kw(mut p: Parser, kw: str) -> Span fails { Error } {
+    if at_ident(p, kw) {
+        let sp = p.tokens[p.pos].span
+        p.pos += 1u64
+        sp
+    } else {
+        fail unexpected_tok_err(p, kw)
+    }
+}
+
+priv fn expect_ident(mut p: Parser) -> (str, Span) fails { Error } {
+    if p.pos < p.tokens.len() && p.tokens[p.pos].kind is .Ident {
+        let name = p.tokens[p.pos].text.clone()
+        let sp = p.tokens[p.pos].span
+        p.pos += 1u64
+        (name, sp)
+    } else {
+        fail unexpected_tok_err(p, "identifier")
+    }
+}
+
+priv fn enter_depth(mut p: Parser) fails { Error } {
+    p.depth += 1u64
+    if p.depth > MAX_PARSE_DEPTH {
+        fail parse_err(p, "template exceeds maximum recursion limits")
+    }
+}
+
+// ============================================================================
+// Expressions
+// ============================================================================
+
+priv fn parse_expr(mut p: Parser) -> Expr fails { Error } {
+    enter_depth(mut p)?
+    defer { p.depth -= 1u64 }
+    parse_if_expr(mut p)?
+}
+
+priv fn parse_expr_noif(mut p: Parser) -> Expr fails { Error } {
+    enter_depth(mut p)?
+    defer { p.depth -= 1u64 }
+    parse_or(mut p)?
+}
+
+priv fn parse_if_expr(mut p: Parser) -> Expr fails { Error } {
+    let start = parser_cur_span(p)
+    let expr = parse_or(mut p)?
+    while skip_ident(mut p, "if") {
+        let cond = parse_or(mut p)?
+        let false_expr: Option<Expr> = if skip_ident(mut p, "else") {
+            .Some(parse_if_expr(mut p)?)
+        } else {
+            .None
+        }
+        expr = Expr {
+            kind: .IfExpr { cond, true_expr: move expr, false_expr },
+            span: expand_span(p, start),
+        }
+    }
+    expr
+}
+
+priv fn parse_or(mut p: Parser) -> Expr fails { Error } {
+    let start = parser_cur_span(p)
+    let left = parse_and(mut p)?
+    while skip_ident(mut p, "or") {
+        let right = parse_and(mut p)?
+        left = Expr {
+            kind: .Binary { op: .Or, left: move left, right },
+            span: expand_span(p, start),
+        }
+    }
+    left
+}
+
+priv fn parse_and(mut p: Parser) -> Expr fails { Error } {
+    let start = parser_cur_span(p)
+    let left = parse_not(mut p)?
+    while skip_ident(mut p, "and") {
+        let right = parse_not(mut p)?
+        left = Expr {
+            kind: .Binary { op: .And, left: move left, right },
+            span: expand_span(p, start),
+        }
+    }
+    left
+}
+
+priv fn parse_not(mut p: Parser) -> Expr fails { Error } {
+    let start = parser_cur_span(p)
+    if skip_ident(mut p, "not") {
+        let inner = parse_not(mut p)?
+        Expr {
+            kind: .Unary { op: .Not, expr: move inner },
+            span: expand_span(p, start),
+        }
+    } else {
+        parse_compare(mut p)?
+    }
+}
+
+priv fn parse_compare(mut p: Parser) -> Expr fails { Error } {
+    let start = parser_cur_span(p)
+    let left = parse_math1(mut p)?
+    let ops: Vec<ComparePart> = []
+    loop {
+        let op: Option<CompareOp> = if skip_kind(mut p, .Eq) {
+            .Some(.Eq)
+        } else if skip_kind(mut p, .Ne) {
+            .Some(.Ne)
+        } else if skip_kind(mut p, .Lt) {
+            .Some(.Lt)
+        } else if skip_kind(mut p, .Lte) {
+            .Some(.Lte)
+        } else if skip_kind(mut p, .Gt) {
+            .Some(.Gt)
+        } else if skip_kind(mut p, .Gte) {
+            .Some(.Gte)
+        } else if skip_ident(mut p, "in") {
+            .Some(.In)
+        } else if at_ident(p, "not") {
+            p.pos += 1u64
+            let _ = expect_ident_kw(mut p, "in")?
+            .Some(.NotIn)
+        } else {
+            .None
+        }
+        let .Some(cmp_op) = op else { break }
+        let rhs = parse_math1(mut p)?
+        ops.push(ComparePart { op: cmp_op, rhs })
+    }
+    if ops.is_empty() {
+        left
+    } else {
+        Expr {
+            kind: .Compare { left: move left, ops: move ops },
+            span: expand_span(p, start),
+        }
+    }
+}
+
+priv fn parse_math1(mut p: Parser) -> Expr fails { Error } {
+    let start = parser_cur_span(p)
+    let left = parse_concat(mut p)?
+    loop {
+        let op: Option<BinOp> = if skip_kind(mut p, .Plus) {
+            .Some(.Add)
+        } else if skip_kind(mut p, .Minus) {
+            .Some(.Sub)
+        } else {
+            .None
+        }
+        let .Some(bin_op) = op else { break }
+        let right = parse_concat(mut p)?
+        left = Expr {
+            kind: .Binary { op: bin_op, left: move left, right },
+            span: expand_span(p, start),
+        }
+    }
+    left
+}
+
+priv fn parse_concat(mut p: Parser) -> Expr fails { Error } {
+    let start = parser_cur_span(p)
+    let left = parse_math2(mut p)?
+    while skip_kind(mut p, .Tilde) {
+        let right = parse_math2(mut p)?
+        left = Expr {
+            kind: .Binary { op: .Concat, left: move left, right },
+            span: expand_span(p, start),
+        }
+    }
+    left
+}
+
+priv fn parse_math2(mut p: Parser) -> Expr fails { Error } {
+    let start = parser_cur_span(p)
+    let left = parse_pow(mut p)?
+    loop {
+        let op: Option<BinOp> = if skip_kind(mut p, .Mul) {
+            .Some(.Mul)
+        } else if skip_kind(mut p, .Div) {
+            .Some(.Div)
+        } else if skip_kind(mut p, .FloorDiv) {
+            .Some(.FloorDiv)
+        } else if skip_kind(mut p, .Mod) {
+            .Some(.Rem)
+        } else {
+            .None
+        }
+        let .Some(bin_op) = op else { break }
+        let right = parse_pow(mut p)?
+        left = Expr {
+            kind: .Binary { op: bin_op, left: move left, right },
+            span: expand_span(p, start),
+        }
+    }
+    left
+}
+
+priv fn parse_pow(mut p: Parser) -> Expr fails { Error } {
+    let start = parser_cur_span(p)
+    let left = parse_unary(mut p)?
+    while skip_kind(mut p, .Pow) {
+        let right = parse_unary(mut p)?
+        left = Expr {
+            kind: .Binary { op: .Pow, left: move left, right },
+            span: expand_span(p, start),
+        }
+    }
+    left
+}
+
+priv fn parse_unary_only(mut p: Parser) -> Expr fails { Error } {
+    let start = parser_cur_span(p)
+    if skip_kind(mut p, .Minus) {
+        let op_start = parser_cur_span(p)
+        let inner = parse_unary_only(mut p)?
+        let post = parse_postfix(mut p, move inner, op_start)?
+        Expr {
+            kind: .Unary { op: .Neg, expr: move post },
+            span: expand_span(p, start),
+        }
+    } else if skip_kind(mut p, .Plus) {
+        let op_start = parser_cur_span(p)
+        let inner = parse_unary_only(mut p)?
+        parse_postfix(mut p, move inner, op_start)?
+    } else {
+        parse_primary(mut p)?
+    }
+}
+
+priv fn parse_unary(mut p: Parser) -> Expr fails { Error } {
+    let start = parser_cur_span(p)
+    let expr = parse_unary_only(mut p)?
+    let post = parse_postfix(mut p, move expr, start)?
+    parse_filter_expr(mut p, move post)?
+}
+
+priv fn parse_postfix(mut p: Parser, move initial: Expr, start: Span) -> Expr fails { Error } {
+    let expr = move initial
+    let cur_start = start
+    loop {
+        if skip_kind(mut p, .Dot) {
+            if p.pos < p.tokens.len() && p.tokens[p.pos].kind is .Ident {
+                let name = p.tokens[p.pos].text.clone()
+                p.pos += 1u64
+                expr = Expr {
+                    kind: .GetAttr { expr: move expr, name },
+                    span: expand_span(p, cur_start),
+                }
+            } else if p.pos < p.tokens.len() && p.tokens[p.pos].kind is .Int {
+                let idx_val = p.tokens[p.pos].int_val
+                let idx_span = p.tokens[p.pos].span
+                p.pos += 1u64
+                let idx_expr = Expr {
+                    kind: .Const(.Int(idx_val.to_i64())),
+                    span: idx_span,
+                }
+                expr = Expr {
+                    kind: .GetItem { expr: move expr, index: move idx_expr },
+                    span: expand_span(p, cur_start),
+                }
+            } else {
+                fail unexpected_tok_err(p, "identifier or integer")
+            }
+        } else if skip_kind(mut p, .BracketOpen) {
+            let slice_start: Option<Expr> = .None
+            let slice_stop: Option<Expr> = .None
+            let slice_step: Option<Expr> = .None
+            let is_slice: bool = false
+
+            if !at_kind(p, .Colon) {
+                if at_kind(p, .BracketClose) {
+                    fail parse_err(p, "empty subscript")
+                }
+                slice_start = .Some(parse_expr(mut p)?)
+            }
+            if skip_kind(mut p, .Colon) {
+                is_slice = true
+                if !at_kind(p, .BracketClose) && !at_kind(p, .Colon) {
+                    slice_stop = .Some(parse_expr(mut p)?)
+                }
+                if skip_kind(mut p, .Colon) && !at_kind(p, .BracketClose) {
+                    slice_step = .Some(parse_expr(mut p)?)
+                }
+            }
+            let _ = expect_kind(mut p, .BracketClose, "`]`")?
+            if !is_slice {
+                let .Some(idx_expr) = move slice_start else {
+                    fail parse_err(p, "empty subscript")
+                }
+                expr = Expr {
+                    kind: .GetItem { expr: move expr, index: move idx_expr },
+                    span: expand_span(p, cur_start),
+                }
+            } else {
+                expr = Expr {
+                    kind: .Slice {
+                        expr: move expr,
+                        start: move slice_start,
+                        stop: move slice_stop,
+                        step: move slice_step,
+                    },
+                    span: expand_span(p, cur_start),
+                }
+            }
+        } else if at_kind(p, .ParenOpen) {
+            let args = parse_call_args(mut p)?
+            expr = Expr {
+                kind: .Call { expr: move expr, args: move args },
+                span: expand_span(p, cur_start),
+            }
+        } else {
+            break
+        }
+    }
+    expr
+}
+
+priv fn parse_filter_or_test_name(mut p: Parser) -> (str, Span) fails { Error } {
+    let (first, start_span) = expect_ident(mut p)?
+    let name: str = first
+    while skip_kind(mut p, .Dot) {
+        let (seg, _) = expect_ident(mut p)?
+        name.push(".")
+        name.push(seg)
+    }
+    (name, expand_span(p, start_span))
+}
+
+priv fn is_bare_test_arg_start(p: Parser) -> bool {
+    let .Some(k) = peek_kind(p) else { return false }
+    if k is .Ident {
+        let kw = p.tokens[p.pos].text
+        if kw == "and" || kw == "or" || kw == "else" || kw == "is" {
+            return false
+        }
+        return true
+    }
+    k is .Str | .Int | .Float | .Plus | .Minus | .BracketOpen | .BraceOpen
+}
+
+priv fn parse_filter_expr(mut p: Parser, move initial: Expr) -> Expr fails { Error } {
+    let expr = move initial
+    loop {
+        if skip_kind(mut p, .Pipe) {
+            let (name, sp) = parse_filter_or_test_name(mut p)?
+            let args: Vec<CallArg> = if at_kind(p, .ParenOpen) {
+                parse_call_args(mut p)?
+            } else {
+                []
+            }
+            expr = Expr {
+                kind: .Filter { name, expr: .Some(move expr), args: move args },
+                span: expand_span(p, sp),
+            }
+        } else if skip_ident(mut p, "is") {
+            let negated: bool = skip_ident(mut p, "not")
+            let (name, sp) = parse_filter_or_test_name(mut p)?
+            let args: Vec<CallArg> = if at_kind(p, .ParenOpen) {
+                parse_call_args(mut p)?
+            } else if is_bare_test_arg_start(p) {
+                let arg_start = parser_cur_span(p)
+                let arg = parse_unary_only(mut p)?
+                let arg_post = parse_postfix(mut p, move arg, arg_start)?
+                let one: Vec<CallArg> = []
+                one.push(.Pos(move arg_post))
+                one
+            } else {
+                []
+            }
+            let full_span = expand_span(p, sp)
+            let tested = Expr {
+                kind: .Test { name, expr: move expr, args: move args },
+                span: full_span,
+            }
+            expr = if negated {
+                Expr {
+                    kind: .Unary { op: .Not, expr: move tested },
+                    span: full_span,
+                }
+            } else {
+                move tested
+            }
+        } else {
+            break
+        }
+    }
+    expr
+}
+
+priv fn parse_call_args(mut p: Parser) -> Vec<CallArg> fails { Error } {
+    let _ = expect_kind(mut p, .ParenOpen, "`(`")?
+    let args: Vec<CallArg> = []
+    let has_kwargs: bool = false
+    loop {
+        if skip_kind(mut p, .ParenClose) {
+            break
+        }
+        if !args.is_empty() {
+            let _ = expect_kind(mut p, .Comma, "`,`")?
+            if skip_kind(mut p, .ParenClose) {
+                break
+            }
+        }
+        if skip_kind(mut p, .Pow) {
+            let e = parse_expr(mut p)?
+            args.push(.KwargSplat(move e))
+            has_kwargs = true
+        } else if skip_kind(mut p, .Mul) {
+            let e = parse_expr(mut p)?
+            args.push(.PosSplat(move e))
+        } else {
+            let e = parse_expr(mut p)?
+            if skip_kind(mut p, .Assign) {
+                match move e.kind {
+                    .Var(kw_name) => {
+                        has_kwargs = true
+                        let val_expr = parse_expr(mut p)?
+                        args.push(.Kwarg { name: kw_name, value: move val_expr })
+                    },
+                    _ => fail parse_err(p, "keyword argument name must be an identifier"),
+                }
+            } else {
+                if has_kwargs {
+                    fail parse_err(p, "non-keyword arg after keyword arg")
+                }
+                args.push(.Pos(move e))
+            }
+        }
+        if args.len() > 2000u64 {
+            fail parse_err(p, "too many arguments in function call")
+        }
+    }
+    args
+}
+
+priv fn parse_primary(mut p: Parser) -> Expr fails { Error } {
+    enter_depth(mut p)?
+    defer { p.depth -= 1u64 }
+
+    if p.pos >= p.tokens.len() {
+        fail unexpected_tok_err(p, "expression")
+    }
+    let kind = p.tokens[p.pos].kind
+    let sp = p.tokens[p.pos].span
+
+    match kind {
+        .Ident => {
+            let text = p.tokens[p.pos].text.clone()
+            p.pos += 1u64
+            if text == "true" || text == "True" {
+                Expr { kind: .Const(.Bool(true)), span: sp }
+            } else if text == "false" || text == "False" {
+                Expr { kind: .Const(.Bool(false)), span: sp }
+            } else if text == "none" || text == "None" {
+                Expr { kind: .Const(.None), span: sp }
+            } else {
+                Expr { kind: .Var(text), span: sp }
+            }
+        },
+        .Str => {
+            let buf: str = p.tokens[p.pos].text.clone()
+            p.pos += 1u64
+            while p.pos < p.tokens.len() && p.tokens[p.pos].kind is .Str {
+                buf.push(p.tokens[p.pos].text)
+                p.pos += 1u64
+            }
+            Expr { kind: .Const(.Str(buf)), span: expand_span(p, sp) }
+        },
+        .Int => {
+            let raw = p.tokens[p.pos].int_val
+            p.pos += 1u64
+            if raw > 9223372036854775807u64 {
+                Expr { kind: .Const(.Float(raw.to_f64())), span: sp }
+            } else {
+                Expr { kind: .Const(.Int(raw.to_i64())), span: sp }
+            }
+        },
+        .Float => {
+            let fv = p.tokens[p.pos].float_val
+            p.pos += 1u64
+            Expr { kind: .Const(.Float(fv)), span: sp }
+        },
+        .ParenOpen => {
+            p.pos += 1u64
+            if skip_kind(mut p, .ParenClose) {
+                return Expr { kind: .List([]), span: expand_span(p, sp) }
+            }
+            let first = parse_expr(mut p)?
+            if skip_kind(mut p, .Comma) {
+                let items: Vec<Expr> = []
+                items.push(move first)
+                while !at_kind(p, .ParenClose) {
+                    items.push(parse_expr(mut p)?)
+                    if !skip_kind(mut p, .Comma) {
+                        break
+                    }
+                }
+                let _ = expect_kind(mut p, .ParenClose, "`)`")?
+                Expr { kind: .List(move items), span: expand_span(p, sp) }
+            } else {
+                let _ = expect_kind(mut p, .ParenClose, "`)`")?
+                first
+            }
+        },
+        .BracketOpen => {
+            p.pos += 1u64
+            let items: Vec<Expr> = []
+            loop {
+                if skip_kind(mut p, .BracketClose) {
+                    break
+                }
+                if !items.is_empty() {
+                    let _ = expect_kind(mut p, .Comma, "`,`")?
+                    if skip_kind(mut p, .BracketClose) {
+                        break
+                    }
+                }
+                items.push(parse_expr(mut p)?)
+            }
+            Expr { kind: .List(move items), span: expand_span(p, sp) }
+        },
+        .BraceOpen => {
+            p.pos += 1u64
+            let entries: Vec<MapExprEntry> = []
+            loop {
+                if skip_kind(mut p, .BraceClose) {
+                    break
+                }
+                if !entries.is_empty() {
+                    let _ = expect_kind(mut p, .Comma, "`,`")?
+                    if skip_kind(mut p, .BraceClose) {
+                        break
+                    }
+                }
+                let k = parse_expr(mut p)?
+                let _ = expect_kind(mut p, .Colon, "`:`")?
+                let v = parse_expr(mut p)?
+                entries.push(MapExprEntry { key: move k, value: move v })
+            }
+            Expr { kind: .Map(move entries), span: expand_span(p, sp) }
+        },
+        _ => fail unexpected_tok_err(p, "expression"),
+    }
+}
+
+// ============================================================================
+// Statements
+// ============================================================================
+
+priv fn parse_assign_name(mut p: Parser, dotted: bool) -> AssignTarget fails { Error } {
+    let (name, _) = expect_ident(mut p)?
+    if is_reserved_assign_name(name) {
+        fail parse_err(p, "cannot assign to reserved variable name $name")
+    }
+    if dotted && at_kind(p, .Dot) {
+        let attrs: Vec<str> = []
+        while skip_kind(mut p, .Dot) {
+            let (attr, _) = expect_ident(mut p)?
+            attrs.push(attr)
+        }
+        .Attr { root: name, attrs: move attrs }
+    } else {
+        .Var(name)
+    }
+}
+
+priv fn parse_assignment(mut p: Parser, dotted: bool) -> AssignTarget fails { Error } {
+    let items: Vec<AssignTarget> = []
+    let is_tuple: bool = false
+    loop {
+        if !items.is_empty() {
+            let _ = expect_kind(mut p, .Comma, "`,`")?
+        }
+        if at_kind(p, .ParenClose) || at_kind(p, .VariableEnd) || at_kind(p, .BlockEnd) || at_ident(p, "in") {
+            break
+        }
+        let item: AssignTarget = if skip_kind(mut p, .ParenOpen) {
+            let inner = parse_assignment(mut p, dotted)?
+            let _ = expect_kind(mut p, .ParenClose, "`)`")?
+            inner
+        } else {
+            parse_assign_name(mut p, dotted)?
+        }
+        items.push(move item)
+        if at_kind(p, .Comma) {
+            is_tuple = true
+        } else {
+            break
+        }
+    }
+    if !is_tuple && items.len() == 1u64 {
+        let popped = items.pop() catch { NotFound {} => fail parse_err(p, "empty assignment") }
+        popped
+    } else {
+        .Tuple(move items)
+    }
+}
+
+priv fn parse_block_expr(mut p: Parser) -> Expr fails { Error } {
+    let start = parser_cur_span(p)
+    let first = parse_expr(mut p)?
+    if !skip_kind(mut p, .Comma) {
+        return first
+    }
+    let items: Vec<Expr> = []
+    items.push(move first)
+    while !at_kind(p, .BlockEnd) {
+        items.push(parse_expr(mut p)?)
+        if !skip_kind(mut p, .Comma) {
+            break
+        }
+    }
+    Expr { kind: .List(move items), span: expand_span(p, start) }
+}
+
+priv fn parse_filter_chain(mut p: Parser) -> Expr fails { Error } {
+    let cur: Option<Expr> = .None
+    while !at_kind(p, .BlockEnd) {
+        if cur is .Some(_) {
+            let _ = expect_kind(mut p, .Pipe, "`|`")?
+        }
+        let (name, sp) = parse_filter_or_test_name(mut p)?
+        let args: Vec<CallArg> = if at_kind(p, .ParenOpen) {
+            parse_call_args(mut p)?
+        } else {
+            []
+        }
+        cur = .Some(Expr {
+            kind: .Filter { name, expr: move cur, args: move args },
+            span: expand_span(p, sp),
+        })
+    }
+    let .Some(res) = move cur else {
+        fail parse_err(p, "expected a filter")
+    }
+    res
+}
+
+priv fn skip_context_marker(mut p: Parser) -> bool fails { Error } {
+    if skip_ident(mut p, "with") || skip_ident(mut p, "without") {
+        let _ = expect_ident_kw(mut p, "context")?
+        true
+    } else {
+        false
+    }
+}
+
+priv fn parse_macro_params(
+    mut p: Parser,
+    mut params: Vec<str>,
+    mut defaults: Vec<Expr>,
+) fails { Error } {
+    let seen: Set<str> = Set.new()
+    loop {
+        if skip_kind(mut p, .ParenClose) {
+            break
+        }
+        if !params.is_empty() {
+            let _ = expect_kind(mut p, .Comma, "`,`")?
+            if skip_kind(mut p, .ParenClose) {
+                break
+            }
+        }
+        let (name, _) = expect_ident(mut p)?
+        if is_reserved_assign_name(name) {
+            fail parse_err(p, "cannot assign to reserved variable name $name")
+        }
+        if !seen.insert(name.clone()) {
+            fail parse_err(p, "duplicate macro argument '$name'")
+        }
+        params.push(name)
+        if skip_kind(mut p, .Assign) {
+            defaults.push(parse_expr(mut p)?)
+        } else if !defaults.is_empty() {
+            fail unexpected_tok_err(p, "`=`")
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum StopSet {
+    Eof
+    EndIfOrElseOrElif
+    EndIf
+    EndForOrElse
+    EndFor
+    EndWith
+    EndSet
+    EndBlock
+    EndFilter
+    EndAutoEscape
+    EndMacro
+    EndCall
+}
+
+priv fn matches_stop_set(p: Parser, stop: StopSet) -> bool {
+    if p.pos >= p.tokens.len() || !(p.tokens[p.pos].kind is .Ident) {
+        return false
+    }
+    let kw = p.tokens[p.pos].text
+    match stop {
+        .Eof => false,
+        .EndIfOrElseOrElif => kw == "endif" || kw == "else" || kw == "elif",
+        .EndIf => kw == "endif",
+        .EndForOrElse => kw == "endfor" || kw == "else",
+        .EndFor => kw == "endfor",
+        .EndWith => kw == "endwith",
+        .EndSet => kw == "endset",
+        .EndBlock => kw == "endblock",
+        .EndFilter => kw == "endfilter",
+        .EndAutoEscape => kw == "endautoescape",
+        .EndMacro => kw == "endmacro",
+        .EndCall => kw == "endcall",
+    }
+}
+
+priv fn stop_set_expected(stop: StopSet) -> str {
+    match stop {
+        .Eof => "end of input",
+        .EndIfOrElseOrElif => "`endif`, `elif`, or `else`",
+        .EndIf => "`endif`",
+        .EndForOrElse => "`endfor` or `else`",
+        .EndFor => "`endfor`",
+        .EndWith => "`endwith`",
+        .EndSet => "`endset`",
+        .EndBlock => "`endblock`",
+        .EndFilter => "`endfilter`",
+        .EndAutoEscape => "`endautoescape`",
+        .EndMacro => "`endmacro`",
+        .EndCall => "`endcall`",
+    }
+}
+
+priv fn subparse(mut p: Parser, stop: StopSet) -> Vec<Stmt> fails { Error } {
+    enter_depth(mut p)?
+    defer { p.depth -= 1u64 }
+
+    let rv: Vec<Stmt> = []
+    while p.pos < p.tokens.len() {
+        let kind = p.tokens[p.pos].kind
+        let sp = p.tokens[p.pos].span
+        match kind {
+            .TemplateData => {
+                let raw = p.tokens[p.pos].text.clone()
+                p.pos += 1u64
+                rv.push(Stmt { kind: .EmitRaw(raw), span: sp })
+            },
+            .VariableStart => {
+                p.pos += 1u64
+                let expr_start = parser_cur_span(p)
+                let expr = parse_expr(mut p)?
+                let expr_span = expand_span(p, expr_start)
+                let _ = expect_kind(mut p, .VariableEnd, "end of variable block")?
+                rv.push(Stmt { kind: .EmitExpr(move expr), span: expr_span })
+            },
+            .BlockStart => {
+                p.pos += 1u64
+                if p.pos >= p.tokens.len() {
+                    fail parse_err(p, "unexpected end of input, expected keyword")
+                }
+                if matches_stop_set(p, stop) {
+                    return rv
+                }
+                let stmt = parse_stmt(mut p)?
+                let _ = expect_kind(mut p, .BlockEnd, "end of block")?
+                rv.push(move stmt)
+            },
+            _ => fail unexpected_tok_err(p, "template content"),
+        }
+    }
+    if !(stop is .Eof) {
+        fail parse_err(p, "unexpected end of input, expected ${stop_set_expected(stop)}")
+    }
+    rv
+}
+
+priv fn parse_if_stmt(mut p: Parser, start: Span) -> Stmt fails { Error } {
+    let cond = parse_expr_noif(mut p)?
+    let _ = expect_kind(mut p, .BlockEnd, "end of block")?
+    let true_body = subparse(mut p, .EndIfOrElseOrElif)?
+    let false_body: Vec<Stmt> = if skip_ident(mut p, "else") {
+        let _ = expect_kind(mut p, .BlockEnd, "end of block")?
+        let body = subparse(mut p, .EndIf)?
+        let _ = expect_ident_kw(mut p, "endif")?
+        body
+    } else if at_ident(p, "elif") {
+        let elif_span = p.tokens[p.pos].span
+        p.pos += 1u64
+        let nested = parse_if_stmt(mut p, elif_span)?
+        let one: Vec<Stmt> = []
+        one.push(move nested)
+        one
+    } else {
+        let _ = expect_ident_kw(mut p, "endif")?
+        []
+    }
+    Stmt {
+        kind: .If { cond, true_body: move true_body, false_body: move false_body },
+        span: expand_span(p, start),
+    }
+}
+
+priv fn parse_stmt(mut p: Parser) -> Stmt fails { Error } {
+    enter_depth(mut p)?
+    defer { p.depth -= 1u64 }
+
+    let (kw, start) = expect_ident(mut p)?
+    if kw == "if" {
+        parse_if_stmt(mut p, start)?
+    } else if kw == "for" {
+        let prev_in_loop = p.in_loop
+        p.in_loop = true
+        defer { p.in_loop = prev_in_loop }
+        let target = parse_assignment(mut p, false)?
+        let _ = expect_ident_kw(mut p, "in")?
+        let iter = parse_expr_noif(mut p)?
+        let filter_expr: Option<Expr> = if skip_ident(mut p, "if") {
+            .Some(parse_expr(mut p)?)
+        } else {
+            .None
+        }
+        let recursive: bool = skip_ident(mut p, "recursive")
+        let _ = expect_kind(mut p, .BlockEnd, "end of block")?
+        let body = subparse(mut p, .EndForOrElse)?
+        let else_body: Vec<Stmt> = if skip_ident(mut p, "else") {
+            let _ = expect_kind(mut p, .BlockEnd, "end of block")?
+            let eb = subparse(mut p, .EndFor)?
+            let _ = expect_ident_kw(mut p, "endfor")?
+            eb
+        } else {
+            let _ = expect_ident_kw(mut p, "endfor")?
+            []
+        }
+        Stmt {
+            kind: .For {
+                target: move target,
+                iter: move iter,
+                filter_expr: move filter_expr,
+                recursive,
+                body: move body,
+                else_body: move else_body,
+            },
+            span: expand_span(p, start),
+        }
+    } else if kw == "set" {
+        let target = parse_assignment(mut p, true)?
+        if at_kind(p, .BlockEnd) || at_kind(p, .Pipe) {
+            let filter: Option<Expr> = if skip_kind(mut p, .Pipe) {
+                .Some(parse_filter_chain(mut p)?)
+            } else {
+                .None
+            }
+            let _ = expect_kind(mut p, .BlockEnd, "end of block")?
+            let body = subparse(mut p, .EndSet)?
+            let _ = expect_ident_kw(mut p, "endset")?
+            Stmt {
+                kind: .SetBlock { target: move target, filter: move filter, body: move body },
+                span: expand_span(p, start),
+            }
+        } else {
+            let _ = expect_kind(mut p, .Assign, "`=`")?
+            let val = parse_block_expr(mut p)?
+            Stmt {
+                kind: .Set { target: move target, value: move val },
+                span: expand_span(p, start),
+            }
+        }
+    } else if kw == "with" {
+        let bindings: Vec<WithBinding> = []
+        while !at_kind(p, .BlockEnd) {
+            if !bindings.is_empty() {
+                let _ = expect_kind(mut p, .Comma, "`,`")?
+            }
+            let target = if skip_kind(mut p, .ParenOpen) {
+                let inner = parse_assignment(mut p, false)?
+                let _ = expect_kind(mut p, .ParenClose, "`)`")?
+                inner
+            } else {
+                parse_assign_name(mut p, false)?
+            }
+            let _ = expect_kind(mut p, .Assign, "`=`")?
+            let val = parse_expr(mut p)?
+            bindings.push(WithBinding { target: move target, value: move val })
+        }
+        let _ = expect_kind(mut p, .BlockEnd, "end of block")?
+        let body = subparse(mut p, .EndWith)?
+        let _ = expect_ident_kw(mut p, "endwith")?
+        Stmt {
+            kind: .With { bindings: move bindings, body: move body },
+            span: expand_span(p, start),
+        }
+    } else if kw == "filter" {
+        let filter = parse_filter_chain(mut p)?
+        let _ = expect_kind(mut p, .BlockEnd, "end of block")?
+        let body = subparse(mut p, .EndFilter)?
+        let _ = expect_ident_kw(mut p, "endfilter")?
+        Stmt {
+            kind: .FilterBlock { filter: move filter, body: move body },
+            span: expand_span(p, start),
+        }
+    } else if kw == "autoescape" {
+        let mode = parse_expr(mut p)?
+        let _ = expect_kind(mut p, .BlockEnd, "end of block")?
+        let body = subparse(mut p, .EndAutoEscape)?
+        let _ = expect_ident_kw(mut p, "endautoescape")?
+        Stmt {
+            kind: .AutoEscape { mode: move mode, body: move body },
+            span: expand_span(p, start),
+        }
+    } else if kw == "block" {
+        if p.in_macro {
+            fail parse_err(p, "block tags in macros are not allowed")
+        }
+        let prev_in_loop = p.in_loop
+        p.in_loop = false
+        defer { p.in_loop = prev_in_loop }
+        let (name, _) = expect_ident(mut p)?
+        let _ = skip_ident(mut p, "scoped")
+        let required: bool = skip_ident(mut p, "required")
+        if !p.blocks.insert(name.clone()) {
+            fail parse_err(p, "block '$name' defined twice")
+        }
+        let _ = expect_kind(mut p, .BlockEnd, "end of block")?
+        let body = subparse(mut p, .EndBlock)?
+        let _ = expect_ident_kw(mut p, "endblock")?
+        if required {
+            for s in body {
+                match s.kind {
+                    .EmitRaw(raw) => {
+                        if !raw.trim().is_empty() {
+                            fail parse_err(p, "Required blocks can only contain comments or whitespace")
+                        }
+                    },
+                    _ => fail parse_err(p, "Required blocks can only contain comments or whitespace"),
+                }
+            }
+        }
+        if p.pos < p.tokens.len() && p.tokens[p.pos].kind is .Ident {
+            let trailing = p.tokens[p.pos].text.clone()
+            if trailing != name {
+                fail parse_err(p, "mismatching name on block. Got `$trailing`, expected `$name`")
+            }
+            p.pos += 1u64
+        }
+        Stmt {
+            kind: .Block { name, required, body: move body },
+            span: expand_span(p, start),
+        }
+    } else if kw == "extends" {
+        let tmpl = parse_expr(mut p)?
+        Stmt {
+            kind: .Extends { template: move tmpl },
+            span: expand_span(p, start),
+        }
+    } else if kw == "include" {
+        let tmpl = parse_expr(mut p)?
+        let skipped_ctx = skip_context_marker(mut p)?
+        let ignore_missing: bool = if skip_ident(mut p, "ignore") {
+            let _ = expect_ident_kw(mut p, "missing")?
+            if !skipped_ctx {
+                let _ = skip_context_marker(mut p)?
+            }
+            true
+        } else {
+            false
+        }
+        Stmt {
+            kind: .Include { template: move tmpl, ignore_missing },
+            span: expand_span(p, start),
+        }
+    } else if kw == "import" {
+        let tmpl = parse_expr(mut p)?
+        let _ = expect_ident_kw(mut p, "as")?
+        let (alias, _) = expect_ident(mut p)?
+        if is_reserved_assign_name(alias) {
+            fail parse_err(p, "cannot assign to reserved variable name $alias")
+        }
+        let _ = skip_context_marker(mut p)?
+        Stmt {
+            kind: .Import { template: move tmpl, alias },
+            span: expand_span(p, start),
+        }
+    } else if kw == "from" {
+        let tmpl = parse_expr(mut p)?
+        let _ = expect_ident_kw(mut p, "import")?
+        let names: Vec<ImportName> = []
+        loop {
+            if skip_context_marker(mut p)? || at_kind(p, .BlockEnd) {
+                break
+            }
+            if !names.is_empty() {
+                let _ = expect_kind(mut p, .Comma, "`,`")?
+            }
+            if skip_context_marker(mut p)? || at_kind(p, .BlockEnd) {
+                break
+            }
+            let (orig, _) = expect_ident(mut p)?
+            if orig.starts_with("_") {
+                fail parse_err(p, "names starting with an underline can not be imported")
+            }
+            let alias: str = if skip_ident(mut p, "as") {
+                let (a, _) = expect_ident(mut p)?
+                if is_reserved_assign_name(a) {
+                    fail parse_err(p, "cannot assign to reserved variable name $a")
+                }
+                a
+            } else {
+                orig.clone()
+            }
+            names.push(ImportName { name: orig, alias })
+        }
+        Stmt {
+            kind: .FromImport { template: move tmpl, names: move names },
+            span: expand_span(p, start),
+        }
+    } else if kw == "macro" {
+        let (name, _) = expect_ident(mut p)?
+        if is_reserved_assign_name(name) {
+            fail parse_err(p, "cannot assign to reserved variable name $name")
+        }
+        let _ = expect_kind(mut p, .ParenOpen, "`(`")?
+        let params: Vec<str> = []
+        let defaults: Vec<Expr> = []
+        parse_macro_params(mut p, mut params, mut defaults)?
+        let _ = expect_kind(mut p, .BlockEnd, "end of block")?
+        let prev_in_loop = p.in_loop
+        let prev_in_macro = p.in_macro
+        p.in_loop = false
+        p.in_macro = true
+        defer {
+            p.in_loop = prev_in_loop
+            p.in_macro = prev_in_macro
+        }
+        let body = subparse(mut p, .EndMacro)?
+        let _ = expect_ident_kw(mut p, "endmacro")?
+        Stmt {
+            kind: .Macro { name, params: move params, defaults: move defaults, body: move body },
+            span: expand_span(p, start),
+        }
+    } else if kw == "call" {
+        let caller_params: Vec<str> = []
+        let caller_defaults: Vec<Expr> = []
+        if skip_kind(mut p, .ParenOpen) {
+            parse_macro_params(mut p, mut caller_params, mut caller_defaults)?
+        }
+        let call_expr = parse_expr(mut p)?
+        match move call_expr.kind {
+            .Call { expr: callee, args: call_args } => {
+                let _ = expect_kind(mut p, .BlockEnd, "end of block")?
+                let prev_in_loop = p.in_loop
+                let prev_in_macro = p.in_macro
+                p.in_loop = false
+                p.in_macro = true
+                defer {
+                    p.in_loop = prev_in_loop
+                    p.in_macro = prev_in_macro
+                }
+                let body = subparse(mut p, .EndCall)?
+                let _ = expect_ident_kw(mut p, "endcall")?
+                Stmt {
+                    kind: .CallBlock {
+                        callee: move callee,
+                        call_args: move call_args,
+                        caller_params: move caller_params,
+                        caller_defaults: move caller_defaults,
+                        body: move body,
+                    },
+                    span: expand_span(p, start),
+                }
+            },
+            _ => fail parse_err(p, "expected call expression in call block"),
+        }
+    } else if kw == "do" {
+        if at_kind(p, .BlockEnd) {
+            fail parse_err(p, "unexpected end of block, expected expression")
+        }
+        let expr = parse_block_expr(mut p)?
+        Stmt { kind: .Do { expr: move expr }, span: expand_span(p, start) }
+    } else if kw == "break" {
+        if !p.in_loop {
+            fail parse_err(p, "'break' must be placed inside a loop")
+        }
+        Stmt { kind: .Break, span: start }
+    } else if kw == "continue" {
+        if !p.in_loop {
+            fail parse_err(p, "'continue' must be placed inside a loop")
+        }
+        Stmt { kind: .Continue, span: start }
+    } else {
+        fail parse_err(p, "unknown statement $kw")
+    }
+}
+
+/// Parse a Jinja2 / MiniJinja template source string into a `TemplateAst`.
+pub fn parse_template(
+    source: str,
+    filename: str,
+    syntax: SyntaxConfig,
+) -> TemplateAst fails { Error } {
+    let tokens = tokenize(source, filename, false, syntax)?
+    let p = Parser {
+        tokens: move tokens,
+        pos: 0u64,
+        filename: filename.clone(),
+        in_macro: false,
+        in_loop: false,
+        blocks: Set.new(),
+        depth: 0u64,
+    }
+    let body = subparse(mut p, .Eof)?
+    TemplateAst { name: filename.clone(), body: move body }
+}
+
+/// Parse a standalone Jinja2 / MiniJinja expression string into an `Expr`.
+pub fn parse_expression(source: str, syntax: SyntaxConfig) -> Expr fails { Error } {
+    let tokens = tokenize(source, "<expression>", true, syntax)?
+    let p = Parser {
+        tokens: move tokens,
+        pos: 0u64,
+        filename: "<expression>",
+        in_macro: false,
+        in_loop: false,
+        blocks: Set.new(),
+        depth: 0u64,
+    }
+    let expr = parse_expr(mut p)?
+    if p.pos < p.tokens.len() {
+        fail parse_err(p, "unexpected input after expression")
+    }
+    expr
+}

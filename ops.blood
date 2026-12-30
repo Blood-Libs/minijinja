@@ -1,0 +1,723 @@
+/// Runtime value operations: arithmetic, string concat, containment, indexing, slicing,
+/// attribute/path lookup, and iterable conversion matching Jinja2 / MiniJinja semantics.
+namespace minijinja
+
+priv const MAX_REPEAT_LEN: u64 = 10_000_000u64
+
+/// Extract Unicode characters of `s` as a vector of 1-character owned strings.
+priv fn str_chars_vec(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let dec = std.text.decode_char(s, i)
+        out.push(s[i..i + dec.len].clone())
+        i += dec.len
+    }
+    out
+}
+
+/// Check if `v` is undefined in a way that should fail under `undef` for iteration/coercion.
+priv fn assert_not_strict_undef(v: Value, undef: UndefinedBehavior) fails { Error } {
+    if v is .Undefined {
+        if undef is .Strict | .SemiStrict {
+            fail make_error(.UndefinedError, "tried to use undefined value")
+        }
+    }
+}
+
+/// Evaluate Jinja2 truthiness honoring `UndefinedBehavior`.
+priv fn val_is_true_checked(v: Value, undef: UndefinedBehavior) -> bool fails { Error } {
+    if v is .Undefined && undef is .Strict {
+        fail make_error(.UndefinedError, "tried to test truthiness of undefined value")
+    }
+    v.is_true()
+}
+
+/// Convert a `Value` to an `i64` if it is an `Int` or `Bool`.
+priv fn val_as_int_or_bool(v: Value) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        .Bool(b) => .Some(if b { 1i64 } else { 0i64 }),
+        _ => .None,
+    }
+}
+
+/// Unary negation `-v`.
+priv fn op_neg(v: Value) -> Value fails { Error } {
+    match v {
+        .Int(n) => {
+            let neg = try {
+                n.checked_neg()?
+            } catch {
+                std.Overflow {} => fail make_error(.InvalidOperation, "integer overflow in negation")
+            }
+            .Int(neg)
+        },
+        .Float(x) => .Float(-x),
+        .Bool(b) => .Int(if b { -1i64 } else { 0i64 }),
+        _ => fail make_error(.InvalidOperation, "cannot negate value of type ${v.kind().name()}"),
+    }
+}
+
+/// Addition `+`: numbers, string concatenation (safety-aware), list concatenation.
+priv fn op_add(a: Value, b: Value, auto_escape: AutoEscape, undef: UndefinedBehavior) -> Value fails { Error } {
+    match (a, b) {
+        (.Str(_) | .SafeStr(_), .Str(_) | .SafeStr(_)) => {
+            op_concat(a, b, auto_escape, undef)?
+        },
+        (.Seq(xs), .Seq(ys)) => {
+            let out: Vec<Value> = Vec.with_capacity(xs.len() + ys.len())
+            for item in xs { out.push(item.clone()) }
+            for item in ys { out.push(item.clone()) }
+            .Seq(move out)
+        },
+        _ => {
+            match (val_as_int_or_bool(a), val_as_int_or_bool(b)) {
+                (.Some(ia), .Some(ib)) => {
+                    let sum = try {
+                        ia.checked_add(ib)?
+                    } catch {
+                        std.Overflow {} => fail make_error(.InvalidOperation, "integer overflow in add")
+                    }
+                    .Int(sum)
+                },
+                _ => {
+                    match (a.as_f64(), b.as_f64()) {
+                        (.Some(fa), .Some(fb)) => .Float(fa + fb),
+                        _ => fail make_error(
+                            .InvalidOperation,
+                            "tried to use + operator on incompatible types ${a.kind().name()} and ${b.kind().name()}",
+                        ),
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Subtraction `-`.
+priv fn op_sub(a: Value, b: Value) -> Value fails { Error } {
+    match (val_as_int_or_bool(a), val_as_int_or_bool(b)) {
+        (.Some(ia), .Some(ib)) => {
+            let diff = try {
+                ia.checked_sub(ib)?
+            } catch {
+                std.Overflow {} => fail make_error(.InvalidOperation, "integer overflow in sub")
+            }
+            .Int(diff)
+        },
+        _ => {
+            match (a.as_f64(), b.as_f64()) {
+                (.Some(fa), .Some(fb)) => .Float(fa - fb),
+                _ => fail make_error(
+                    .InvalidOperation,
+                    "tried to use - operator on incompatible types ${a.kind().name()} and ${b.kind().name()}",
+                ),
+            }
+        },
+    }
+}
+
+priv fn repeat_str(s: str, count: i64, is_safe: bool) -> Value fails { Error } {
+    if count <= 0i64 || s.is_empty() {
+        return if is_safe { .SafeStr("") } else { .Str("") }
+    }
+    let c: u64 = count.to_u64()
+    if s.len() > MAX_REPEAT_LEN / std.num.max<u64>(c, 1u64) {
+        fail make_error(.InvalidOperation, "repeated string exceeds maximum allowed length")
+    }
+    let out: str = std.text.with_capacity(s.len() * c)
+    for _ in 0..c {
+        out.push(s)
+    }
+    if is_safe { .SafeStr(out) } else { .Str(out) }
+}
+
+priv fn repeat_seq(xs: Vec<Value>, count: i64) -> Value fails { Error } {
+    if count <= 0i64 || xs.is_empty() {
+        return .Seq([])
+    }
+    let c: u64 = count.to_u64()
+    if xs.len() > MAX_REPEAT_LEN / std.num.max<u64>(c, 1u64) {
+        fail make_error(.InvalidOperation, "repeated sequence exceeds maximum allowed length")
+    }
+    let out: Vec<Value> = Vec.with_capacity(xs.len() * c)
+    for _ in 0..c {
+        for item in xs {
+            out.push(item.clone())
+        }
+    }
+    .Seq(move out)
+}
+
+/// Multiplication `*`: numeric multiply, string repetition, list repetition.
+priv fn op_mul(a: Value, b: Value) -> Value fails { Error } {
+    match (a, b) {
+        (.Str(s), .Int(n)) => repeat_str(s, n, false)?,
+        (.SafeStr(s), .Int(n)) => repeat_str(s, n, true)?,
+        (.Int(n), .Str(s)) => repeat_str(s, n, false)?,
+        (.Int(n), .SafeStr(s)) => repeat_str(s, n, true)?,
+        (.Str(s), .Bool(bl)) => repeat_str(s, if bl { 1i64 } else { 0i64 }, false)?,
+        (.SafeStr(s), .Bool(bl)) => repeat_str(s, if bl { 1i64 } else { 0i64 }, true)?,
+        (.Bool(bl), .Str(s)) => repeat_str(s, if bl { 1i64 } else { 0i64 }, false)?,
+        (.Bool(bl), .SafeStr(s)) => repeat_str(s, if bl { 1i64 } else { 0i64 }, true)?,
+        (.Seq(xs), .Int(n)) => repeat_seq(xs, n)?,
+        (.Int(n), .Seq(xs)) => repeat_seq(xs, n)?,
+        (.Seq(xs), .Bool(bl)) => repeat_seq(xs, if bl { 1i64 } else { 0i64 })?,
+        (.Bool(bl), .Seq(xs)) => repeat_seq(xs, if bl { 1i64 } else { 0i64 })?,
+        _ => {
+            match (val_as_int_or_bool(a), val_as_int_or_bool(b)) {
+                (.Some(ia), .Some(ib)) => {
+                    let prod = try {
+                        ia.checked_mul(ib)?
+                    } catch {
+                        std.Overflow {} => fail make_error(.InvalidOperation, "integer overflow in mul")
+                    }
+                    .Int(prod)
+                },
+                _ => {
+                    match (a.as_f64(), b.as_f64()) {
+                        (.Some(fa), .Some(fb)) => .Float(fa * fb),
+                        _ => fail make_error(
+                            .InvalidOperation,
+                            "tried to use * operator on incompatible types ${a.kind().name()} and ${b.kind().name()}",
+                        ),
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// True division `/` (always produces `Float`, errors on division by zero).
+priv fn op_div(a: Value, b: Value) -> Value fails { Error } {
+    match (a.as_f64(), b.as_f64()) {
+        (.Some(fa), .Some(fb)) => {
+            if fb == 0.0f64 {
+                fail make_error(.InvalidOperation, "division by zero")
+            }
+            .Float(fa / fb)
+        },
+        _ => fail make_error(
+            .InvalidOperation,
+            "tried to use / operator on incompatible types ${a.kind().name()} and ${b.kind().name()}",
+        ),
+    }
+}
+
+/// Floor division `//` matching Python / MiniJinja semantics.
+priv fn op_floor_div(a: Value, b: Value) -> Value fails { Error } {
+    match (val_as_int_or_bool(a), val_as_int_or_bool(b)) {
+        (.Some(ia), .Some(ib)) => {
+            if ib == 0i64 {
+                fail make_error(.InvalidOperation, "division by zero")
+            }
+            if ia == std.i64.MIN && ib == -1i64 {
+                fail make_error(.InvalidOperation, "integer overflow in floor division")
+            }
+            let q: i64 = ia / ib
+            let r: i64 = ia % ib
+            let adj: i64 = if r != 0i64 && ((r < 0i64) != (ib < 0i64)) { q - 1i64 } else { q }
+            .Int(adj)
+        },
+        _ => {
+            match (a.as_f64(), b.as_f64()) {
+                (.Some(fa), .Some(fb)) => {
+                    if fb == 0.0f64 {
+                        fail make_error(.InvalidOperation, "division by zero")
+                    }
+                    .Float(std.f64.floor(fa / fb))
+                },
+                _ => fail make_error(
+                    .InvalidOperation,
+                    "tried to use // operator on incompatible types ${a.kind().name()} and ${b.kind().name()}",
+                ),
+            }
+        },
+    }
+}
+
+/// Modulo `%` matching Python / MiniJinja floor-remainder semantics.
+priv fn op_rem(a: Value, b: Value) -> Value fails { Error } {
+    match (val_as_int_or_bool(a), val_as_int_or_bool(b)) {
+        (.Some(ia), .Some(ib)) => {
+            if ib == 0i64 {
+                fail make_error(.InvalidOperation, "division by zero")
+            }
+            if ia == std.i64.MIN && ib == -1i64 {
+                return .Int(0i64)
+            }
+            let r: i64 = ia % ib
+            let adj: i64 = if r != 0i64 && ((r < 0i64) != (ib < 0i64)) { r + ib } else { r }
+            .Int(adj)
+        },
+        _ => {
+            match (a.as_f64(), b.as_f64()) {
+                (.Some(fa), .Some(fb)) => {
+                    if fb == 0.0f64 {
+                        fail make_error(.InvalidOperation, "division by zero")
+                    }
+                    let rem = fa - std.f64.floor(fa / fb) * fb
+                    .Float(rem)
+                },
+                _ => fail make_error(
+                    .InvalidOperation,
+                    "tried to use % operator on incompatible types ${a.kind().name()} and ${b.kind().name()}",
+                ),
+            }
+        },
+    }
+}
+
+/// Power `**` operator.
+priv fn op_pow(a: Value, b: Value) -> Value fails { Error } {
+    match (val_as_int_or_bool(a), val_as_int_or_bool(b)) {
+        (.Some(ia), .Some(ib)) => {
+            if ib < 0i64 {
+                return .Float(std.f64.pow(ia.to_f64(), ib.to_f64()))
+            }
+            let base: i64 = ia
+            let exp: u64 = ib.to_u64()
+            let acc: i64 = 1i64
+            while exp > 0u64 {
+                if (exp & 1u64) == 1u64 {
+                    acc = try {
+                        acc.checked_mul(base)?
+                    } catch {
+                        std.Overflow {} => fail make_error(.InvalidOperation, "integer overflow in pow")
+                    }
+                }
+                exp = exp >> 1u64
+                if exp > 0u64 {
+                    base = try {
+                        base.checked_mul(base)?
+                    } catch {
+                        std.Overflow {} => fail make_error(.InvalidOperation, "integer overflow in pow")
+                    }
+                }
+            }
+            .Int(acc)
+        },
+        _ => {
+            match (a.as_f64(), b.as_f64()) {
+                (.Some(fa), .Some(fb)) => .Float(std.f64.pow(fa, fb)),
+                _ => fail make_error(
+                    .InvalidOperation,
+                    "tried to use ** operator on incompatible types ${a.kind().name()} and ${b.kind().name()}",
+                ),
+            }
+        },
+    }
+}
+
+/// String concatenation `~` honoring auto-escape safety propagation.
+priv fn op_concat(a: Value, b: Value, auto_escape: AutoEscape, undef: UndefinedBehavior) -> Value fails { Error } {
+    assert_not_strict_undef(a, undef)?
+    assert_not_strict_undef(b, undef)?
+    let any_safe: bool = a.is_safe() || b.is_safe()
+    if any_safe && !(auto_escape is .None) {
+        let out: str = ""
+        write_escaped(mut out, auto_escape, a, undef)?
+        write_escaped(mut out, auto_escape, b, undef)?
+        .SafeStr(out)
+    } else {
+        let out: str = ""
+        push_value_display(mut out, a)
+        push_value_display(mut out, b)
+        if a.is_safe() && b.is_safe() { .SafeStr(out) } else { .Str(out) }
+    }
+}
+
+/// Containment check `needle in container`.
+priv fn op_contains(
+    needle: Value,
+    container: Value,
+    namespaces: [NamespaceObj],
+    undef: UndefinedBehavior,
+) -> bool fails { Error } {
+    match container {
+        .Undefined | .SilentUndefined => {
+            assert_not_strict_undef(container, undef)?
+            false
+        },
+        .Str(hay) | .SafeStr(hay) => {
+            match needle.as_str_view() {
+                .Some(sub) => hay.contains(sub),
+                .None => {
+                    let s = needle.to_display_str()
+                    hay.contains(s)
+                },
+            }
+        },
+        .Seq(items) => {
+            for item in items {
+                if val_eq(item, needle) {
+                    return true
+                }
+            }
+            false
+        },
+        .Map(entries) => {
+            let key: str = match needle.as_str_view() {
+                .Some(s) => s.to_owned(),
+                .None => needle.to_display_str(),
+            }
+            for e in entries {
+                if e.key == key {
+                    return true
+                }
+            }
+            false
+        },
+        .Namespace(id) => {
+            if id >= namespaces.len() { return false }
+            let key: str = match needle.as_str_view() {
+                .Some(s) => s.to_owned(),
+                .None => needle.to_display_str(),
+            }
+            for e in namespaces[id].entries {
+                if e.key == key {
+                    return true
+                }
+            }
+            false
+        },
+        _ => fail make_error(
+            .InvalidOperation,
+            "cannot perform a containment check on this value (${container.kind().name()})",
+        ),
+    }
+}
+
+/// Convert a value to a list of elements for iteration (`for`, `|list`, `|sort`, etc.).
+priv fn val_to_iter_vec(
+    v: Value,
+    namespaces: [NamespaceObj],
+    undef: UndefinedBehavior,
+) -> Vec<Value> fails { Error } {
+    match v {
+        .Undefined | .SilentUndefined => {
+            assert_not_strict_undef(v, undef)?
+            []
+        },
+        .Seq(items) => items.clone(),
+        .Str(s) => {
+            let chars = str_chars_vec(s)
+            let out: Vec<Value> = Vec.with_capacity(chars.len())
+            for ch in move chars {
+                out.push(.Str(ch))
+            }
+            out
+        },
+        .SafeStr(s) => {
+            let chars = str_chars_vec(s)
+            let out: Vec<Value> = Vec.with_capacity(chars.len())
+            for ch in move chars {
+                out.push(.SafeStr(ch))
+            }
+            out
+        },
+        .Map(entries) => {
+            let out: Vec<Value> = Vec.with_capacity(entries.len())
+            for e in entries {
+                out.push(.Str(e.key.clone()))
+            }
+            out
+        },
+        .Namespace(id) => {
+            let out: Vec<Value> = []
+            if id < namespaces.len() {
+                for e in namespaces[id].entries {
+                    out.push(.Str(e.key.clone()))
+                }
+            }
+            out
+        },
+        _ => fail make_error(
+            .InvalidOperation,
+            "value of type ${v.kind().name()} is not iterable",
+        ),
+    }
+}
+
+/// Lookup an attribute on `v` (`.name`), handling `UndefinedBehavior`.
+priv fn val_get_attr(
+    v: Value,
+    name: str,
+    namespaces: [NamespaceObj],
+    undef: UndefinedBehavior,
+) -> Value fails { Error } {
+    match v {
+        .Undefined | .SilentUndefined => {
+            match undef {
+                .Chainable => .Undefined,
+                .Lenient | .SemiStrict | .Strict => {
+                    fail make_error(.UndefinedError, "cannot access attribute '$name' on undefined value")
+                },
+            }
+        },
+        .Map(entries) => {
+            for e in entries {
+                if e.key == name {
+                    return e.value.clone()
+                }
+            }
+            .Undefined
+        },
+        .Namespace(id) => {
+            if id < namespaces.len() {
+                for e in namespaces[id].entries {
+                    if e.key == name {
+                        return e.value.clone()
+                    }
+                }
+            }
+            .Undefined
+        },
+        .Seq(items) => {
+            let idx_opt: Option<u64> = try {
+                .Some(std.num.parse_u64(name)?)
+            } catch {
+                std.Malformed { .. } | std.Overflow {} => .None
+            }
+            if idx_opt is .Some(idx) {
+                if idx < items.len() { items[idx].clone() } else { .Undefined }
+            } else {
+                .Undefined
+            }
+        },
+        _ => .Undefined,
+    }
+}
+
+/// Lookup an item by index/key (`v[idx]`), supporting negative indices on sequences and strings.
+priv fn val_get_item(
+    v: Value,
+    idx: Value,
+    namespaces: [NamespaceObj],
+    undef: UndefinedBehavior,
+) -> Value fails { Error } {
+    match v {
+        .Undefined | .SilentUndefined => {
+            match undef {
+                .Chainable => .Undefined,
+                .Lenient | .SemiStrict | .Strict => {
+                    fail make_error(.UndefinedError, "cannot index into undefined value")
+                },
+            }
+        },
+        .Seq(items) => {
+            let .Some(i) = val_as_int_or_bool(idx) else {
+                return .Undefined
+            }
+            let n: i64 = items.len().to_i64()
+            let adj: i64 = if i < 0i64 { n + i } else { i }
+            if adj >= 0i64 && adj < n {
+                items[adj.to_u64()].clone()
+            } else {
+                .Undefined
+            }
+        },
+        .Str(s) | .SafeStr(s) => {
+            let .Some(i) = val_as_int_or_bool(idx) else {
+                return .Undefined
+            }
+            let chars = str_chars_vec(s)
+            let n: i64 = chars.len().to_i64()
+            let adj: i64 = if i < 0i64 { n + i } else { i }
+            if adj >= 0i64 && adj < n {
+                let ch = chars[adj.to_u64()].clone()
+                if v.is_safe() { .SafeStr(ch) } else { .Str(ch) }
+            } else {
+                .Undefined
+            }
+        },
+        .Map(entries) => {
+            let key: str = match idx.as_str_view() {
+                .Some(s) => s.to_owned(),
+                .None => idx.to_display_str(),
+            }
+            for e in entries {
+                if e.key == key {
+                    return e.value.clone()
+                }
+            }
+            .Undefined
+        },
+        .Namespace(id) => {
+            let key: str = match idx.as_str_view() {
+                .Some(s) => s.to_owned(),
+                .None => idx.to_display_str(),
+            }
+            if id < namespaces.len() {
+                for e in namespaces[id].entries {
+                    if e.key == key {
+                        return e.value.clone()
+                    }
+                }
+            }
+            .Undefined
+        },
+        _ => .Undefined,
+    }
+}
+
+/// Dotted attribute/index path lookup (e.g. `"user.address.city"` or `"1.name"`).
+priv fn val_get_path(
+    v: Value,
+    path: str,
+    namespaces: [NamespaceObj],
+) -> Value {
+    let parts = path.split(".")
+    let cur = v.clone()
+    for part in parts {
+        if cur.is_undefined() || cur.is_none() {
+            return .Undefined
+        }
+        cur = match cur {
+            .Map(entries) => {
+                let found: Value = .Undefined
+                for e in entries {
+                    if e.key == part {
+                        found = e.value.clone()
+                        break
+                    }
+                }
+                found
+            },
+            .Namespace(id) => {
+                let found: Value = .Undefined
+                if id < namespaces.len() {
+                    for e in namespaces[id].entries {
+                        if e.key == part {
+                            found = e.value.clone()
+                            break
+                        }
+                    }
+                }
+                found
+            },
+            .Seq(items) => {
+                let idx_opt: Option<i64> = try {
+                    .Some(std.num.parse_i64(part)?)
+                } catch {
+                    std.Malformed { .. } | std.Overflow {} => .None
+                }
+                if idx_opt is .Some(i) {
+                    let n: i64 = items.len().to_i64()
+                    let adj: i64 = if i < 0i64 { n + i } else { i }
+                    if adj >= 0i64 && adj < n { items[adj.to_u64()].clone() } else { .Undefined }
+                } else {
+                    .Undefined
+                }
+            },
+            _ => .Undefined,
+        }
+    }
+    cur
+}
+
+priv fn slice_opt_i64(v: Value, label: str) -> Option<i64> fails { Error } {
+    match v {
+        .None | .Undefined | .SilentUndefined => .None,
+        .Int(n) => .Some(n),
+        .Bool(b) => .Some(if b { 1i64 } else { 0i64 }),
+        _ => fail make_error(.InvalidOperation, "slice $label must be an integer"),
+    }
+}
+
+priv fn compute_slice_indices(
+    len: u64,
+    start_opt: Option<i64>,
+    stop_opt: Option<i64>,
+    step_opt: Option<i64>,
+) -> Vec<u64> fails { Error } {
+    let step: i64 = step_opt ?? 1i64
+    if step == 0i64 {
+        fail make_error(.InvalidOperation, "slice step cannot be zero")
+    }
+    let n: i64 = len.to_i64()
+    let out: Vec<u64> = []
+    if step > 0i64 {
+        let start: i64 = match start_opt {
+            .None => 0i64,
+            .Some(s) => {
+                let a: i64 = if s < 0i64 { n + s } else { s }
+                std.num.clamp<i64>(a, 0i64, n)
+            },
+        }
+        let stop: i64 = match stop_opt {
+            .None => n,
+            .Some(s) => {
+                let a: i64 = if s < 0i64 { n + s } else { s }
+                std.num.clamp<i64>(a, 0i64, n)
+            },
+        }
+        let i: i64 = start
+        while i < stop {
+            out.push(i.to_u64())
+            i += step
+        }
+    } else {
+        let start: i64 = match start_opt {
+            .None => n - 1i64,
+            .Some(s) => {
+                let a: i64 = if s < 0i64 { n + s } else { s }
+                if a < -1i64 { -1i64 } else if a >= n { n - 1i64 } else { a }
+            },
+        }
+        let stop: i64 = match stop_opt {
+            .None => -1i64,
+            .Some(s) => {
+                let a: i64 = if s < 0i64 { n + s } else { s }
+                if a < -1i64 { -1i64 } else if a >= n { n - 1i64 } else { a }
+            },
+        }
+        let i: i64 = start
+        while i > stop {
+            if i >= 0i64 && i < n {
+                out.push(i.to_u64())
+            }
+            i += step
+        }
+    }
+    out
+}
+
+/// Slice a string or sequence (`v[start:stop:step]`).
+priv fn op_slice(
+    v: Value,
+    start_val: Value,
+    stop_val: Value,
+    step_val: Value,
+    undef: UndefinedBehavior,
+) -> Value fails { Error } {
+    let start_opt = slice_opt_i64(start_val, "start")?
+    let stop_opt = slice_opt_i64(stop_val, "stop")?
+    let step_opt = slice_opt_i64(step_val, "step")?
+    match v {
+        .Undefined | .SilentUndefined => {
+            assert_not_strict_undef(v, undef)?
+            .Seq([])
+        },
+        .Str(s) | .SafeStr(s) => {
+            let chars = str_chars_vec(s)
+            let idxs = compute_slice_indices(chars.len(), start_opt, stop_opt, step_opt)?
+            let out: str = ""
+            for idx in idxs {
+                out.push(chars[idx])
+            }
+            if v.is_safe() { .SafeStr(out) } else { .Str(out) }
+        },
+        .Seq(items) => {
+            let idxs = compute_slice_indices(items.len(), start_opt, stop_opt, step_opt)?
+            let out: Vec<Value> = Vec.with_capacity(idxs.len())
+            for idx in idxs {
+                out.push(items[idx].clone())
+            }
+            .Seq(move out)
+        },
+        _ => fail make_error(.InvalidOperation, "cannot slice value of type ${v.kind().name()}"),
+    }
+}
