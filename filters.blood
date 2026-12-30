@@ -62,12 +62,52 @@ priv fn val_to_str_checked(v: Value, undef: UndefinedBehavior) -> (str, bool) fa
     }
 }
 
-priv fn wrap_safety(s: str, is_safe: bool) -> Value {
-    if is_safe { .SafeStr(s.clone()) } else { .Str(s.clone()) }
+@inline
+priv fn wrap_safety(move s: str, is_safe: bool) -> Value {
+    if is_safe { .SafeStr(s) } else { .Str(s) }
+}
+
+/// ASCII fast-path uppercase (keeps <=23B strings inline in SSO with zero heap allocs).
+@inline
+priv fn str_upper_fast(s: str) -> str from {} {
+    if std.text.is_ascii(s) {
+        std.text.ascii_upper_str(s)
+    } else {
+        std.text.upper(s)
+    }
+}
+
+/// ASCII fast-path lowercase (keeps <=23B strings inline in SSO with zero heap allocs).
+@inline
+priv fn str_lower_fast(s: str) -> str from {} {
+    if std.text.is_ascii(s) {
+        std.text.ascii_lower_str(s)
+    } else {
+        std.text.lower(s)
+    }
 }
 
 priv fn filter_title(s: str) -> str {
     let n: u64 = s.len()
+    if std.text.is_ascii(s) {
+        let bs: [u8] = s
+        let out = std.text.Builder.with_capacity(n)
+        let capitalize: bool = true
+        for i in 0u64..n {
+            let b: u8 = bs[i] & 127u8
+            let is_sep: bool = b == '-' || b == '(' || b == '{' || b == '[' || b == '<' || is_ws_byte(b)
+            if is_sep {
+                out.push_byte(b)
+                capitalize = true
+            } else if capitalize {
+                out.push_byte(std.text.ascii_upper(b) & 127u8)
+                capitalize = false
+            } else {
+                out.push_byte(std.text.ascii_lower(b) & 127u8)
+            }
+        }
+        return out.finish()
+    }
     let out: str = std.text.with_capacity(n)
     let capitalize: bool = true
     let i: u64 = 0u64
@@ -96,6 +136,15 @@ priv fn filter_title(s: str) -> str {
 
 priv fn filter_capitalize(s: str) -> str {
     if s.is_empty() { return "" }
+    if std.text.is_ascii(s) {
+        let bs: [u8] = s
+        let out = std.text.Builder.with_capacity(bs.len())
+        out.push_byte(std.text.ascii_upper(bs[0]) & 127u8)
+        for i in 1u64..bs.len() {
+            out.push_byte(std.text.ascii_lower(bs[i]) & 127u8)
+        }
+        return out.finish()
+    }
     let dec = std.text.decode_char(s, 0u64)
     let first: view str = s[0..dec.len]
     let rest: view str = s[dec.len..s.len()]
@@ -105,39 +154,55 @@ priv fn filter_capitalize(s: str) -> str {
     out
 }
 
-priv fn replace_limited(s: str, from: str, to: str, max_count: u64) -> str {
+priv fn replace_limited(s: str, from: str, to: str, max_count: u64) -> str from {} {
     if max_count == 0u64 {
         return s.clone()
+    }
+    if max_count == std.u64.MAX && !from.is_empty() {
+        let fb: [u8] = from
+        let tb: [u8] = to
+        if fb.len() == 1u64 && tb.len() == 1u64 && fb[0] < 128u8 && tb[0] < 128u8 {
+            return std.text.replace_ascii_byte(s, fb[0], tb[0])
+        }
+        return s.replace(from, to)
     }
     if from.is_empty() {
         // Python/MiniJinja behavior: inserting `to` around each char
         let chars = str_chars_vec(s)
-        let out: str = ""
+        let out = std.text.Builder.with_capacity(s.len() + to.len() * (chars.len() + 1u64))
         let replaced: u64 = 0u64
         for ch in chars {
             if replaced < max_count {
-                out.push(to)
+                out.push_str(to)
                 replaced += 1u64
             }
-            out.push(ch)
+            out.push_str(ch)
         }
         if replaced < max_count {
-            out.push(to)
+            out.push_str(to)
         }
-        return out
+        return out.finish()
     }
-    let out: str = ""
-    let pos: u64 = 0u64
     let n: u64 = s.len()
     let flen: u64 = from.len()
-    let count: u64 = 0u64
+    let first_hit = std.text.find_sub_in(s, 0u64, n, from)
+    let .Some(hit0) = first_hit else {
+        return s.clone()
+    }
+    let out = std.text.Builder.with_capacity(n)
+    if hit0 > 0u64 {
+        out.push_str(s[0..hit0])
+    }
+    out.push_str(to)
+    let pos: u64 = hit0 + flen
+    let count: u64 = 1u64
     while pos <= n && count < max_count {
         match std.text.find_sub_in(s, pos, n, from) {
             .Some(hit) => {
                 if hit > pos {
-                    out.push(s[pos..hit])
+                    out.push_str(s[pos..hit])
                 }
-                out.push(to)
+                out.push_str(to)
                 pos = hit + flen
                 count += 1u64
             },
@@ -145,9 +210,9 @@ priv fn replace_limited(s: str, from: str, to: str, max_count: u64) -> str {
         }
     }
     if pos < n {
-        out.push(s[pos..n])
+        out.push_str(s[pos..n])
     }
-    out
+    out.finish()
 }
 
 priv fn cmp_val_case(a: Value, b: Value, case_sensitive: bool, reverse: bool) -> Ordering {
@@ -406,7 +471,7 @@ priv fn filter_indent(
             out.push_byte('\n')
         }
     }
-    wrap_safety(out, is_safe)
+    wrap_safety(move out, is_safe)
 }
 
 priv fn filter_int(val: Value, pos: [Value], kwargs: [KwargEntry]) -> Value fails { Error } {
@@ -621,14 +686,92 @@ priv fn eval_builtin_filter(
 ) -> Value from {} fails { Error } {
     let undef = st.config.undefined_behavior
 
+    // Fast-path hot filters before general dispatch.
     if name == "upper" {
         check_no_args(name, pos, kwargs)?
-        let (s, safe) = val_to_str_checked(val, undef)?
-        wrap_safety(std.text.upper(s), safe)
+        match val {
+            .Str(s) => return .Str(str_upper_fast(s)),
+            .SafeStr(s) => return .SafeStr(str_upper_fast(s)),
+            _ => {
+                let (s, safe) = val_to_str_checked(val, undef)?
+                return wrap_safety(str_upper_fast(s), safe)
+            },
+        }
     } else if name == "lower" {
         check_no_args(name, pos, kwargs)?
-        let (s, safe) = val_to_str_checked(val, undef)?
-        wrap_safety(std.text.lower(s), safe)
+        match val {
+            .Str(s) => return .Str(str_lower_fast(s)),
+            .SafeStr(s) => return .SafeStr(str_lower_fast(s)),
+            _ => {
+                let (s, safe) = val_to_str_checked(val, undef)?
+                return wrap_safety(str_lower_fast(s), safe)
+            },
+        }
+    } else if name == "replace" {
+        kwarg_check_allowed(name, kwargs, ["count"])?
+        if pos.len() < 2u64 {
+            fail make_error(.MissingArgument, "filter 'replace' requires 'old' and 'new' arguments")
+        }
+        if pos.len() > 3u64 {
+            fail make_error(.TooManyArguments, "filter 'replace' takes at most 3 positional arguments")
+        }
+        let max_count: u64 = if pos.len() == 3u64 {
+            let c = val_to_i64_arg(pos[2], "count")?
+            if c < 0i64 { std.u64.MAX } else { c.to_u64() }
+        } else if !kwargs.is_empty() && kwarg_get(kwargs, "count") is .Some(cv) {
+            let c = val_to_i64_arg(cv, "count")?
+            if c < 0i64 { std.u64.MAX } else { c.to_u64() }
+        } else {
+            std.u64.MAX
+        }
+        // Fast path: all three operands are plain strings (zero pre-clones).
+        if val is .Str(s_v) && pos[0] is .Str(from_v) && pos[1] is .Str(to_v) {
+            return .Str(replace_limited(s_v, from_v, to_v, max_count))
+        }
+        let (s_raw, s_safe) = val_to_str_checked(val, undef)?
+        let (from_raw, from_safe) = val_to_str_checked(pos[0], undef)?
+        let (to_raw, to_safe) = val_to_str_checked(pos[1], undef)?
+        let safety_aware: bool = !(st.auto_escape is .None) && (s_safe || from_safe || to_safe)
+        if safety_aware {
+            let s_esc = std.text.Builder.new()
+            write_escaped_builder(mut s_esc, st.auto_escape, val, undef)?
+            let to_esc = std.text.Builder.new()
+            write_escaped_builder(mut to_esc, st.auto_escape, pos[1], undef)?
+            return .SafeStr(replace_limited(s_esc.finish(), from_raw, to_esc.finish(), max_count))
+        } else {
+            return .Str(replace_limited(s_raw, from_raw, to_raw, max_count))
+        }
+    } else if name == "escape" || name == "e" {
+        check_no_args(name, pos, kwargs)?
+        if val.is_safe() {
+            return val.clone()
+        }
+        let mode = match st.auto_escape {
+            .None => AutoEscape.Html,
+            other => other,
+        }
+        if mode is .Html && val is .Str(s) {
+            return .SafeStr(html_escape(s))
+        }
+        let out = std.text.Builder.new()
+        write_escaped_builder(mut out, mode, val, undef)?
+        return .SafeStr(out.finish())
+    } else if name == "length" || name == "count" {
+        check_no_args(name, pos, kwargs)?
+        if val.is_undefined() {
+            assert_not_strict_undef(val, undef)?
+            return .Int(0i64)
+        }
+        match val {
+            .Namespace(id) => {
+                let n: u64 = if id < st.namespaces.len() { st.namespaces[id].entries.len() } else { 0u64 }
+                return .Int(n.to_i64())
+            },
+            _ => match val.len() {
+                .Some(n) => return .Int(n.to_i64()),
+                .None => fail make_error(.InvalidOperation, "cannot calculate length of value of type ${val.kind().name()}"),
+            },
+        }
     } else if name == "title" {
         check_no_args(name, pos, kwargs)?
         let (s, _) = val_to_str_checked(val, undef)?
@@ -648,39 +791,7 @@ priv fn eval_builtin_filter(
         } else {
             s.trim()
         }
-        wrap_safety(res, safe)
-    } else if name == "replace" {
-        kwarg_check_allowed(name, kwargs, ["count"])?
-        if pos.len() < 2u64 {
-            fail make_error(.MissingArgument, "filter 'replace' requires 'old' and 'new' arguments")
-        }
-        if pos.len() > 3u64 {
-            fail make_error(.TooManyArguments, "filter 'replace' takes at most 3 positional arguments")
-        }
-        let count_opt: Option<i64> = if pos.len() == 3u64 {
-            .Some(val_to_i64_arg(pos[2], "count")?)
-        } else if kwarg_get(kwargs, "count") is .Some(cv) {
-            .Some(val_to_i64_arg(cv, "count")?)
-        } else {
-            .None
-        }
-        let max_count: u64 = match count_opt {
-            .None => std.u64.MAX,
-            .Some(c) => if c < 0i64 { std.u64.MAX } else { c.to_u64() },
-        }
-        let (s_raw, s_safe) = val_to_str_checked(val, undef)?
-        let (from_raw, from_safe) = val_to_str_checked(pos[0], undef)?
-        let (to_raw, to_safe) = val_to_str_checked(pos[1], undef)?
-        let safety_aware: bool = !(st.auto_escape is .None) && (s_safe || from_safe || to_safe)
-        if safety_aware {
-            let s_esc: str = ""
-            write_escaped(mut s_esc, st.auto_escape, val, undef)?
-            let to_esc: str = ""
-            write_escaped(mut to_esc, st.auto_escape, pos[1], undef)?
-            .SafeStr(replace_limited(s_esc, from_raw, to_esc, max_count))
-        } else {
-            .Str(replace_limited(s_raw, from_raw, to_raw, max_count))
-        }
+        wrap_safety(move res, safe)
     } else if name == "split" {
         if !kwargs.is_empty() || pos.len() > 2u64 {
             fail make_error(.TooManyArguments, "filter 'split' takes at most 2 positional arguments")
@@ -734,7 +845,7 @@ priv fn eval_builtin_filter(
         }
         let out: Vec<Value> = Vec.with_capacity(parts.len())
         for p in move parts {
-            out.push(wrap_safety(p, safe))
+            out.push(wrap_safety(move p, safe))
         }
         .Seq(move out)
     } else if name == "lines" {
@@ -743,7 +854,7 @@ priv fn eval_builtin_filter(
         let ls = s.lines()
         let out: Vec<Value> = Vec.with_capacity(ls.len())
         for l in move ls {
-            out.push(wrap_safety(l, safe))
+            out.push(wrap_safety(move l, safe))
         }
         .Seq(move out)
     } else if name == "join" {
@@ -765,8 +876,38 @@ priv fn eval_builtin_filter(
         } else {
             .None
         }
-        let items = val_to_iter_vec(val, st.namespaces.view_of(), undef)?
         let (sep_str, sep_safe) = val_to_str_checked(sep_val, undef)?
+        // Fast path: joining a `.Seq` directly without cloning the sequence when no attribute path is used.
+        if val is .Seq(seq_items) && attr_opt is .None {
+            let any_safe: bool = sep_safe
+            if !(st.auto_escape is .None) && !any_safe {
+                for item in seq_items {
+                    if item.is_safe() {
+                        any_safe = true
+                        break
+                    }
+                }
+            }
+            let safety_aware: bool = !(st.auto_escape is .None) && any_safe
+            let out = std.text.Builder.with_capacity(seq_items.len() * (sep_str.len() + 8u64))
+            if safety_aware {
+                let sep_b = std.text.Builder.new()
+                write_escaped_builder(mut sep_b, st.auto_escape, sep_val, undef)?
+                let sep_out = sep_b.finish()
+                for i in 0..seq_items.len() {
+                    if i > 0u64 { out.push_str(sep_out) }
+                    write_escaped_builder(mut out, st.auto_escape, seq_items[i], undef)?
+                }
+                return .SafeStr(out.finish())
+            } else {
+                for i in 0..seq_items.len() {
+                    if i > 0u64 { out.push_str(sep_str) }
+                    push_value_display_builder(mut out, seq_items[i])
+                }
+                return .Str(out.finish())
+            }
+        }
+        let items = val_to_iter_vec(val, st.namespaces.view_of(), undef)?
         let any_safe: bool = sep_safe
         let resolved: Vec<Value> = Vec.with_capacity(items.len())
         for item in items {
@@ -778,38 +919,22 @@ priv fn eval_builtin_filter(
             resolved.push(move cur)
         }
         let safety_aware: bool = !(st.auto_escape is .None) && any_safe
-        let out: str = ""
-        let sep_out: str = if safety_aware {
-            let tmp: str = ""
-            write_escaped(mut tmp, st.auto_escape, sep_val, undef)?
-            tmp
-        } else {
-            sep_str
-        }
-        for i in 0..resolved.len() {
-            if i > 0u64 { out.push(sep_out) }
-            if safety_aware {
-                write_escaped(mut out, st.auto_escape, resolved[i], undef)?
-            } else {
-                push_value_display(mut out, resolved[i])
+        let out = std.text.Builder.with_capacity(resolved.len() * (sep_str.len() + 8u64))
+        if safety_aware {
+            let sep_b = std.text.Builder.new()
+            write_escaped_builder(mut sep_b, st.auto_escape, sep_val, undef)?
+            let sep_out = sep_b.finish()
+            for i in 0..resolved.len() {
+                if i > 0u64 { out.push_str(sep_out) }
+                write_escaped_builder(mut out, st.auto_escape, resolved[i], undef)?
             }
-        }
-        if safety_aware { .SafeStr(out) } else { .Str(out) }
-    } else if name == "length" || name == "count" {
-        check_no_args(name, pos, kwargs)?
-        if val.is_undefined() {
-            assert_not_strict_undef(val, undef)?
-            return .Int(0i64)
-        }
-        match val {
-            .Namespace(id) => {
-                let n: u64 = if id < st.namespaces.len() { st.namespaces[id].entries.len() } else { 0u64 }
-                .Int(n.to_i64())
-            },
-            _ => match val.len() {
-                .Some(n) => .Int(n.to_i64()),
-                .None => fail make_error(.InvalidOperation, "cannot calculate length of value of type ${val.kind().name()}"),
-            },
+            .SafeStr(out.finish())
+        } else {
+            for i in 0..resolved.len() {
+                if i > 0u64 { out.push_str(sep_str) }
+                push_value_display_builder(mut out, resolved[i])
+            }
+            .Str(out.finish())
         }
     } else if name == "first" {
         check_no_args(name, pos, kwargs)?
@@ -862,7 +987,7 @@ priv fn eval_builtin_filter(
                     i -= 1u64
                     out.push(chars[i])
                 }
-                wrap_safety(out, val.is_safe())
+                wrap_safety(move out, val.is_safe())
             },
             _ => {
                 let items = val_to_iter_vec(val, st.namespaces.view_of(), undef)?
@@ -988,18 +1113,6 @@ priv fn eval_builtin_filter(
         } else {
             val.clone()
         }
-    } else if name == "escape" || name == "e" {
-        check_no_args(name, pos, kwargs)?
-        if val.is_safe() {
-            return val.clone()
-        }
-        let out: str = ""
-        let mode = match st.auto_escape {
-            .None => AutoEscape.Html,
-            other => other,
-        }
-        write_escaped(mut out, mode, val, undef)?
-        .SafeStr(out)
     } else if name == "safe" {
         check_no_args(name, pos, kwargs)?
         let (s, _) = val_to_str_checked(val, undef)?

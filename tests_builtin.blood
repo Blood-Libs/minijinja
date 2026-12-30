@@ -50,6 +50,16 @@ priv fn test_int_is_odd(v: Value) -> Option<bool> {
 priv fn test_str_is_lower(v: Value) -> bool {
     let .Some(s) = v.as_str_view() else { return false }
     if s.is_empty() { return false }
+    if std.text.is_ascii(s) {
+        let bs: [u8] = s
+        let has_cased: bool = false
+        for i in 0..bs.len() {
+            let b: u8 = bs[i]
+            if b >= 'A' && b <= 'Z' { return false }
+            if b >= 'a' && b <= 'z' { has_cased = true }
+        }
+        return has_cased
+    }
     let has_cased: bool = false
     let n: u64 = s.len()
     let i: u64 = 0u64
@@ -72,6 +82,16 @@ priv fn test_str_is_lower(v: Value) -> bool {
 priv fn test_str_is_upper(v: Value) -> bool {
     let .Some(s) = v.as_str_view() else { return false }
     if s.is_empty() { return false }
+    if std.text.is_ascii(s) {
+        let bs: [u8] = s
+        let has_cased: bool = false
+        for i in 0..bs.len() {
+            let b: u8 = bs[i]
+            if b >= 'a' && b <= 'z' { return false }
+            if b >= 'A' && b <= 'Z' { has_cased = true }
+        }
+        return has_cased
+    }
     let has_cased: bool = false
     let n: u64 = s.len()
     let i: u64 = 0u64
@@ -183,16 +203,26 @@ priv fn eval_builtin_test(
         check_test_no_extra_args(name, pos, kwargs, 1u64)?
         assert_not_strict_undef(val, undef)?
         assert_not_strict_undef(pos[0], undef)?
-        let s = val.to_display_str()
-        let pfx = pos[0].to_display_str()
-        s.starts_with(pfx)
+        match (val.as_str_view(), pos[0].as_str_view()) {
+            (.Some(s), .Some(pfx)) => s.starts_with(pfx),
+            _ => {
+                let s = val.to_display_str()
+                let pfx = pos[0].to_display_str()
+                s.starts_with(pfx)
+            },
+        }
     } else if name == "endingwith" {
         check_test_no_extra_args(name, pos, kwargs, 1u64)?
         assert_not_strict_undef(val, undef)?
         assert_not_strict_undef(pos[0], undef)?
-        let s = val.to_display_str()
-        let sfx = pos[0].to_display_str()
-        s.ends_with(sfx)
+        match (val.as_str_view(), pos[0].as_str_view()) {
+            (.Some(s), .Some(sfx)) => s.ends_with(sfx),
+            _ => {
+                let s = val.to_display_str()
+                let sfx = pos[0].to_display_str()
+                s.ends_with(sfx)
+            },
+        }
     } else if name == "lower" {
         check_test_no_extra_args(name, pos, kwargs, 0u64)?
         test_str_is_lower(val)

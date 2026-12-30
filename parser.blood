@@ -121,7 +121,7 @@ priv fn expect_ident_kw(mut p: Parser, kw: str) -> Span fails { Error } {
 
 priv fn expect_ident(mut p: Parser) -> (str, Span) fails { Error } {
     if p.pos < p.tokens.len() && p.tokens[p.pos].kind is .Ident {
-        let name = p.tokens[p.pos].text.clone()
+        let name = std.mem.take(mut p.tokens[p.pos].text)
         let sp = p.tokens[p.pos].span
         p.pos += 1u64
         (name, sp)
@@ -354,7 +354,7 @@ priv fn parse_postfix(mut p: Parser, move initial: Expr, start: Span) -> Expr fa
     loop {
         if skip_kind(mut p, .Dot) {
             if p.pos < p.tokens.len() && p.tokens[p.pos].kind is .Ident {
-                let name = p.tokens[p.pos].text.clone()
+                let name = std.mem.take(mut p.tokens[p.pos].text)
                 p.pos += 1u64
                 expr = Expr {
                     kind: .GetAttr { expr: move expr, name },
@@ -559,20 +559,24 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { Error } {
 
     match kind {
         .Ident => {
-            let text = p.tokens[p.pos].text.clone()
-            p.pos += 1u64
-            if text == "true" || text == "True" {
+            let is_true: bool = p.tokens[p.pos].text == "true" || p.tokens[p.pos].text == "True"
+            if is_true {
+                p.pos += 1u64
                 Expr { kind: .Const(.Bool(true)), span: sp }
-            } else if text == "false" || text == "False" {
+            } else if p.tokens[p.pos].text == "false" || p.tokens[p.pos].text == "False" {
+                p.pos += 1u64
                 Expr { kind: .Const(.Bool(false)), span: sp }
-            } else if text == "none" || text == "None" {
+            } else if p.tokens[p.pos].text == "none" || p.tokens[p.pos].text == "None" {
+                p.pos += 1u64
                 Expr { kind: .Const(.None), span: sp }
             } else {
+                let text = std.mem.take(mut p.tokens[p.pos].text)
+                p.pos += 1u64
                 Expr { kind: .Var(text), span: sp }
             }
         },
         .Str => {
-            let buf: str = p.tokens[p.pos].text.clone()
+            let buf: str = std.mem.take(mut p.tokens[p.pos].text)
             p.pos += 1u64
             while p.pos < p.tokens.len() && p.tokens[p.pos].kind is .Str {
                 buf.push(p.tokens[p.pos].text)
@@ -849,13 +853,13 @@ priv fn subparse(mut p: Parser, stop: StopSet) -> Vec<Stmt> fails { Error } {
     enter_depth(mut p)?
     defer { p.depth -= 1u64 }
 
-    let rv: Vec<Stmt> = []
+    let rv: Vec<Stmt> = Vec.with_capacity(if stop is .Eof { p.tokens.len() / 4u64 + 4u64 } else { 4u64 })
     while p.pos < p.tokens.len() {
         let kind = p.tokens[p.pos].kind
         let sp = p.tokens[p.pos].span
         match kind {
             .TemplateData => {
-                let raw = p.tokens[p.pos].text.clone()
+                let raw = std.mem.take(mut p.tokens[p.pos].text)
                 p.pos += 1u64
                 rv.push(Stmt { kind: .EmitRaw(raw), span: sp })
             },
@@ -1050,8 +1054,8 @@ priv fn parse_stmt(mut p: Parser) -> Stmt fails { Error } {
             }
         }
         if p.pos < p.tokens.len() && p.tokens[p.pos].kind is .Ident {
-            let trailing = p.tokens[p.pos].text.clone()
-            if trailing != name {
+            if p.tokens[p.pos].text != name {
+                let trailing: view str = p.tokens[p.pos].text
                 fail parse_err(p, "mismatching name on block. Got `$trailing`, expected `$name`")
             }
             p.pos += 1u64
@@ -1222,7 +1226,7 @@ pub fn parse_template(
         depth: 0u64,
     }
     let body = subparse(mut p, .Eof)?
-    TemplateAst { name: filename.clone(), body: move body }
+    TemplateAst { name: move p.filename, body: move body }
 }
 
 /// Parse a standalone Jinja2 / MiniJinja expression string into an `Expr`.

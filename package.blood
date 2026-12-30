@@ -2,7 +2,7 @@
 /// `caps: []`, zero `unsafe`, zero disk I/O in core, compatible with native and `wasm32-unknown-unknown`.
 Package {
     name: "minijinja"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
 }

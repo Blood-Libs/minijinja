@@ -1,0 +1,181 @@
+/// Regression and correctness tests for v0.2.0 fast paths:
+/// chunked HTML escaping (all specials + UTF-8), nested/deep loops with `loop.*` + `namespace`,
+/// macros inside loops (positional, defaults, kwargs, closures, recursion, `caller`),
+/// hot ASCII/Unicode filters, and render heap-allocation budgets.
+namespace minijinja
+
+test "html escape chunked fast path covers all 6 specials boundaries and multibyte utf8" {
+    // No specials -> exact roundtrip (ASCII and multi-byte UTF-8)
+    assert html_escape("") == ""
+    assert html_escape("plain ASCII 0123456789 _-.") == "plain ASCII 0123456789 _-."
+    assert html_escape("Café — 日本語 🚀 résumé") == "Café — 日本語 🚀 résumé"
+
+    // All 6 MiniJinja HTML specials individually and adjacent
+    assert html_escape("<>&\"'/") == "&lt;&gt;&amp;&quot;&#x27;&#x2f;"
+    assert html_escape("<start") == "&lt;start"
+    assert html_escape("end>") == "end&gt;"
+    assert html_escape("a/b/c") == "a&#x2f;b&#x2f;c"
+
+    // Mixed multi-byte UTF-8 with HTML specials at start, middle, and end
+    let mixed = "<Café> & \"日本語\" '🚀'/fim"
+    assert html_escape(mixed) == "&lt;Café&gt; &amp; &quot;日本語&quot; &#x27;🚀&#x27;&#x2f;fim"
+
+    // Direct `write_escaped` into existing `str` buffer preserves prefix and escapes in-place
+    let buf: str = "PRE:"
+    write_escaped(mut buf, .Html, .Str(mixed), .Lenient)?
+    assert buf == "PRE:&lt;Café&gt; &amp; &quot;日本語&quot; &#x27;🚀&#x27;&#x2f;fim"
+
+    // Template HTML auto-escape + `|escape` + `|upper` + `|lower` with specials and UTF-8
+    let env = Environment.new()
+    let mb = Value.map()
+    mb.set_str("raw", "<a&b> \"café\"/'Z'")
+    mb.set("safe_raw", Value.from_safe_str("<b>café</b>"))
+    let ctx = mb.finish()
+    let tpl = "{{ raw }}|{{ raw|escape }}|{{ raw|upper }}|{{ raw|lower }}|{{ safe_raw|upper }}|{{ safe_raw|lower }}"
+    let out = provide { TemplateLoader.Empty } {
+        env.render_named_str("t.html", tpl, ctx)?
+    }
+    let want = "&lt;a&amp;b&gt; &quot;café&quot;&#x2f;&#x27;Z&#x27;|&lt;a&amp;b&gt; &quot;café&quot;&#x2f;&#x27;Z&#x27;|&lt;A&amp;B&gt; &quot;CAFÉ&quot;&#x2f;&#x27;Z&#x27;|&lt;a&amp;b&gt; &quot;café&quot;&#x2f;&#x27;z&#x27;|<B>CAFÉ</B>|<b>café</b>"
+    assert out == want
+}
+
+test "deep and nested loops with loop attrs namespace scope isolation and break continue" {
+    let ctx = Value.from_json_str(
+        "{\"groups\": [{\"id\": \"A\", \"vals\": [1, 2, 3]}, {\"id\": \"B\", \"vals\": [4, 5]}], \"tags\": [\"x\", \"y\"]}"
+    )?
+    // Nested loops over root and dynamic sequences + outer/inner `loop.*` + namespace accumulation
+    // + inner `{% set %}` must not leak to next iteration + overwriting loop var must reset next iter
+    let tpl = "{%- set ns = namespace(sum=0, pairs=0) -%}"
+        .concat("{%- for g in groups -%}")
+        .concat("[G{{ loop.index }}/{{ loop.length }}:{{ loop.first }}:{{ loop.last }}:{{ g.id }}:")
+        .concat("{%- for v in g.vals -%}")
+        .concat("{%- set ns.sum = ns.sum + v -%}")
+        .concat("{%- set ns.pairs = ns.pairs + 1 -%}")
+        .concat("{%- set leaked = v * 10 -%}")
+        .concat("{%- if v == 2 %}{% set v = 99 %}{% endif -%}")
+        .concat("({{ loop.index0 }}:{{ loop.previtem }}<{{ v }}>{{ loop.nextitem }}:{{ leaked }})")
+        .concat("{%- endfor -%}")
+        .concat("|after={{ leaked is defined }}|g_still={{ g.id }}]")
+        .concat("{%- endfor -%}")
+        .concat("SUM={{ ns.sum }},N={{ ns.pairs }}")
+
+    let out = render_str(tpl, ctx)?
+    let want = "[G1/2:True:False:A:(0:<1>2:10)(1:1<99>3:20)(2:2<3>:30)|after=False|g_still=A][G2/2:False:True:B:(0:<4>5:40)(1:4<5>:50)|after=False|g_still=B]SUM=15,N=5"
+    assert out == want
+
+    // Nested `for` over two root sequences (`RootSeq` nested in `RootSeq`) with break/continue
+    let nested_root = "{%- for g in groups -%}{%- for t in tags -%}{% if g.id == 'A' and t == 'y' %}{% break %}{% endif %}{{ g.id }}-{{ t }}:{{ loop.index }};{%- endfor -%}{%- endfor -%}"
+    assert render_str(nested_root, ctx)? == "A-x:1;B-x:1;B-y:2;"
+
+    // Deeply nested 3-level loop with `loop.changed` and `loop.cycle`
+    let deep = "{%- for i in range(2) -%}{%- for j in range(2) -%}{%- for k in [1, 1, 2] -%}{% if loop.changed(k) %}{{ i }}{{ j }}{{ k }}{{ loop.cycle('a','b') }} {% endif %}{%- endfor -%}{%- endfor -%}{%- endfor -%}"
+    assert render_str(deep, Value.empty_map())? == "001a 002a 011a 012a 101a 102a 111a 112a "
+}
+
+test "macros inside loops positional kwargs closures recursion and caller" {
+    let env = Environment.new()
+    let ctx = Value.from_json_str(
+        "{\"items\": [{\"name\": \"A<1>\", \"cat\": \"hw\", \"n\": 3}, {\"name\": \"B&2\", \"cat\": \"net\", \"n\": 4}]}"
+    )?
+    // Non-reentrant macro (direct-to-Builder fast path) + closure over local `{% set %}`
+    // + kwargs + defaults + recursive macro + `call`/`caller` all invoked inside a loop
+    let tpl = "{%- set pfx = 'TAG' -%}"
+        .concat("{%- macro badge(lbl, tone='std') -%}<b class=\"{{ tone|lower }}\">{{ pfx }}:{{ lbl|upper }}</b>{%- endmacro -%}")
+        .concat("{%- macro fact(k) -%}{% if k <= 1 %}1{% else %}{{ k * (fact(k - 1)|int) }}{% endif %}{%- endmacro -%}")
+        .concat("{%- macro wrap(id) -%}<div id=\"{{ id }}\">{{ caller() }}</div>{%- endmacro -%}")
+        .concat("{%- for it in items -%}")
+        .concat("{{ badge(it.cat, it.cat) }}")
+        .concat("{{ badge(tone='Hi', lbl=it.name) }}")
+        .concat("{{ badge(it.cat) }}")
+        .concat("F={{ fact(it.n) }}")
+        .concat("{% call wrap(loop.index) %}{{ it.name }}{% endcall %}")
+        .concat("{%- endfor -%}")
+
+    let out = provide { TemplateLoader.Empty } {
+        env.render_named_str("page.html", tpl, ctx)?
+    }
+    let want = "<b class=\"hw\">TAG:HW</b><b class=\"hi\">TAG:A&lt;1&gt;</b><b class=\"std\">TAG:HW</b>F=6<div id=\"1\">A&lt;1&gt;</div><b class=\"net\">TAG:NET</b><b class=\"hi\">TAG:B&amp;2</b><b class=\"std\">TAG:NET</b>F=24<div id=\"2\">B&amp;2</div>"
+    assert out == want
+
+    // Nested macro defined inside another macro captures outer macro's parameters
+    let nested_m = "{%- macro outer(x) -%}{%- macro inner(y) -%}{{ x }}:{{ y }}{%- endmacro -%}{{ inner('b') }}{%- endmacro -%}{{ outer('a') }}"
+    assert render_str(nested_m, Value.empty_map())? == "a:b"
+}
+
+test "macro imported from non-autoescaped template still escapes in html caller" (_seed: u64, mut _t: std.Tape) {
+    let env = Environment.new()
+    let store = MemStore.new()
+    store.add("plain.txt", "{% macro raw_tag(s) %}<i>{{ s }}</i>{% endmacro %}")
+    let html_caller = "{% from 'plain.txt' import raw_tag %}{{ raw_tag('x') }}"
+    let escaped_out = provide { MemLoader(store) } {
+        env.render_named_str("view.html", html_caller, Value.empty_map())?
+    }
+    assert escaped_out == "&lt;i&gt;x&lt;&#x2f;i&gt;"
+}
+
+test "hot filters fast paths ascii unicode replace length join title capitalize" {
+    let ctx = Value.from_json_str(
+        "{\"sku\": \"SKU_0042_HW\", \"uni\": \"café_é\", \"xs\": [\"a\", \"b\", \"c\"], \"empty\": \"\"}"
+    )?
+    // Single-byte ASCII replace + chained upper/lower
+    assert render_str("{{ sku|replace('_', '-')|lower }}|{{ sku|replace('_', '-')|upper }}", ctx)? == "sku-0042-hw|SKU-0042-HW"
+    // Multi-byte UTF-8 replace + limited count + absent needle
+    assert render_str("{{ uni|replace('_', '-') }}|{{ uni|replace('é', 'e', 1) }}|{{ sku|replace('ZZ', 'YY') }}", ctx)? == "café-é|cafe_é|SKU_0042_HW"
+    // Length on ASCII vs multi-byte UTF-8 vs empty vs Seq vs Namespace
+    assert render_str("{{ sku|length }}|{{ uni|length }}|{{ empty|length }}|{{ xs|length }}", ctx)? == "11|6|0|3"
+    assert render_str("{% set ns = namespace(a=1, b=2) %}{{ ns|length }}", ctx)? == "2"
+    // Join fast path on Seq (plain and safety-aware in HTML)
+    assert render_str("{{ xs|join(' / ') }}", ctx)? == "a / b / c"
+    let env = Environment.new()
+    let mb = Value.map()
+    let s_list: Vec<Value> = [Value.from_str("<a>"), Value.from_safe_str("<b>")]
+    mb.set("parts", Value.from_seq(move s_list))
+    let html_join = provide { TemplateLoader.Empty } {
+        env.render_named_str("j.html", "{{ parts|join('&') }}", mb.finish())?
+    }
+    assert html_join == "&lt;a&gt;&amp;<b>"
+    // Title and capitalize ASCII + Unicode
+    assert render_str("{{ 'hello-world (test)'|title }}|{{ 'héllo wörld'|title }}|{{ 'hELLO'|capitalize }}|{{ 'éLAN'|capitalize }}", ctx)? == "Hello-World (Test)|Héllo Wörld|Hello|Élan"
+}
+
+@budget(max_heap_allocs: 200)
+priv fn render_catalog_loop_budgeted(env: Environment, ctx: Value) -> str fails { Error } {
+    provide { TemplateLoader.Empty } {
+        env.render("mini.html", ctx)?
+    }
+}
+
+test "render loop with macros filters namespace stays under tight heap allocation budget" {
+    let items: Vec<Value> = Vec.with_capacity(50u64)
+    for i in 0u64..50u64 {
+        let mb = Value.map()
+        mb.set_i64("id", i.to_i64())
+        mb.set_str("name", "Item <$i> & \"Pro\"/v1")
+        mb.set_str("cat", if i % 2u64 == 0u64 { "hardware" } else { "audio" })
+        mb.set_str("sku", "SKU_000${i}_HW")
+        mb.set_i64("price", 1995i64 + i.to_i64() * 100i64)
+        mb.set_i64("stock", (i % 10u64).to_i64())
+        mb.set_bool("featured", i % 3u64 == 0u64)
+        items.push(mb.finish())
+    }
+    let root = Value.map()
+    root.set_str("title", "Budget <Check>")
+    root.set("items", Value.from_seq(move items))
+    let ctx = root.finish()
+
+    let tpl = "{%- macro badge(l, t) -%}<b class=\"{{ t|lower }}\">{{ l|upper }}</b>{%- endmacro -%}"
+        .concat("{%- set ns = namespace(total=0, cnt=0) -%}<h1>{{ title }}</h1>")
+        .concat("{%- for item in items -%}")
+        .concat("{%- set ns.total = ns.total + item.price -%}")
+        .concat("{%- if item.stock > 0 %}{% set ns.cnt = ns.cnt + 1 %}{% endif -%}")
+        .concat("<p>{{ loop.index }}:{{ item.name|escape }}:{{ item.sku|replace('_', '-')|lower }}:{{ badge(item.cat, item.cat) }}:{{ item.price // 100 }}.{{ item.price % 100 }}:{{ item.name|length }}</p>")
+        .concat("{%- endfor -%}T={{ ns.total }}/{{ ns.cnt }}")
+
+    let env = Environment.new()
+    env.add_template("mini.html", tpl)?
+    let out = render_catalog_loop_budgeted(env, ctx)?
+    assert out.starts_with("<h1>Budget &lt;Check&gt;</h1>")
+    assert out.contains("<b class=\"hardware\">HARDWARE</b>")
+    assert out.contains("sku-0000-hw")
+    assert out.ends_with("T=222250/45")
+}

@@ -17,6 +17,7 @@ priv struct MacroDef {
     pub closure: Vec<MapEntry>
     pub auto_escape: AutoEscape
     pub filename: str
+    pub may_reenter: bool
 }
 
 /// One layer in a template inheritance block stack.
@@ -39,18 +40,39 @@ priv struct ActiveBlockCall {
     pub layer_idx: u64
 }
 
+/// Zero-copy or owned backing storage for a `{% for %}` loop.
+priv enum LoopItems {
+    /// Iterates directly over `ctx`'s root map entry `root_idx` (a `.Seq`), avoiding sequence clones.
+    RootSeq { root_idx: u64 }
+    /// Iterates over a materialized sequence moved into the frame without extra cloning.
+    Owned(Vec<Value>)
+}
+
 /// Active `{% for %}` loop state exposed through the `loop` variable.
 priv struct LoopFrame {
     pub index0: u64
     pub length: u64
     pub depth0: u64
-    pub items: Vec<Value>
+    pub source: LoopItems
     pub last_changed: Option<Vec<Value>>
     pub is_recursive: bool
     pub target: AssignTarget
     pub filter_expr: Option<Expr>
     pub body: Vec<Stmt>
     pub else_body: Vec<Stmt>
+}
+
+/// Value stored in a local scope frame, supporting zero-copy loop item bindings.
+priv enum ScopeVal {
+    Owned(Value)
+    RootSeqElem { root_idx: u64, elem_idx: u64 }
+    LoopOwnedElem { loop_idx: u64, elem_idx: u64 }
+}
+
+/// Single variable binding in a local scope frame.
+priv struct ScopeEntry {
+    pub key: str
+    pub val: ScopeVal
 }
 
 /// Evaluated call arguments split into positional values and keyword entries.
@@ -72,13 +94,16 @@ priv struct EvalState {
     pub config: Config
     pub auto_escape: AutoEscape
     pub filename: str
-    pub scopes: Vec<Vec<MapEntry>>
+    pub scopes: Vec<Vec<ScopeEntry>>
+    pub free_frames: Vec<Vec<ScopeEntry>>
+    pub scope_base: u64
+    pub loop_base: u64
+    pub active_macro: Option<u64>
     pub namespaces: Vec<NamespaceObj>
     pub macros: Vec<MacroDef>
     pub blocks: Vec<BlockStackEntry>
     pub active_blocks: Vec<ActiveBlockCall>
     pub loops: Vec<LoopFrame>
-    pub env_templates: std.SecureMap<str, TemplateAst>
     pub depth: u64
     pub loop_iters: u64
 }
@@ -87,26 +112,23 @@ priv fn new_eval_state(
     config: Config,
     filename: str,
     auto_escape: AutoEscape,
-    ctx: Value,
-    env_templates: std.SecureMap<str, TemplateAst>,
 ) -> EvalState {
-    let root_scope: Vec<MapEntry> = match ctx {
-        .Map(entries) => entries.clone(),
-        _ => [],
-    }
-    let scopes: Vec<Vec<MapEntry>> = []
-    scopes.push(move root_scope)
+    let scopes: Vec<Vec<ScopeEntry>> = Vec.with_capacity(8u64)
+    scopes.push(Vec.with_capacity(4u64))
     EvalState {
         config: config.clone(),
         auto_escape,
         filename: filename.clone(),
         scopes: move scopes,
+        free_frames: Vec.with_capacity(4u64),
+        scope_base: 0u64,
+        loop_base: 0u64,
+        active_macro: .None,
         namespaces: [],
         macros: [],
         blocks: [],
         active_blocks: [],
-        loops: [],
-        env_templates: env_templates.clone(),
+        loops: Vec.with_capacity(4u64),
         depth: 0u64,
         loop_iters: 0u64,
     }
@@ -119,64 +141,336 @@ priv fn eval_enter_depth(mut st: EvalState) fails { Error } {
     }
 }
 
+@cold
+priv fn attach_err_location(move e: Error, filename: str, sp: Span) -> Error {
+    e.with_location(filename, sp)
+}
+
+/// Heuristic initial capacity for the HTML output `std.text.Builder`.
+priv fn estimate_output_capacity(stmts: [Stmt]) -> u64 {
+    let has_loop: bool = for s in stmts {
+        match s.kind {
+            .For { .. } => break true,
+            .If { true_body, false_body, .. } => {
+                let inner_loop: bool = for ts in true_body {
+                    if ts.kind is .For { .. } { break true }
+                } else {
+                    for fs in false_body {
+                        if fs.kind is .For { .. } { break true }
+                    } else {
+                        false
+                    }
+                }
+                if inner_loop { break true }
+            },
+            _ => {},
+        }
+    } else {
+        false
+    }
+    if has_loop { 16384u64 } else { 256u64 }
+}
+
 // ============================================================================
-// Scope Helpers
+// Root Context & Scope Helpers
 // ============================================================================
 
+priv fn root_seq_index(ctx: Value, name: str) -> Option<u64> {
+    match ctx {
+        .Map(entries) => {
+            for i in 0u64..entries.len() {
+                if entries[i].key == name {
+                    if entries[i].value is .Seq(_) {
+                        return .Some(i)
+                    }
+                    return .None
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn root_seq_len(ctx: Value, root_idx: u64) -> u64 {
+    match ctx {
+        .Map(entries) => {
+            if root_idx < entries.len() {
+                match entries[root_idx].value {
+                    .Seq(items) => items.len(),
+                    _ => 0u64,
+                }
+            } else {
+                0u64
+            }
+        },
+        _ => 0u64,
+    }
+}
+
+priv fn root_seq_elem_view(ctx: Value, root_idx: u64, elem_idx: u64) -> Option<view Value> from { ctx } {
+    match ctx {
+        .Map(entries) => {
+            if root_idx < entries.len() {
+                match entries[root_idx].value {
+                    .Seq(items) => {
+                        if elem_idx < items.len() {
+                            .Some(items[elem_idx])
+                        } else {
+                            .None
+                        }
+                    },
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn scope_alloc_frame(mut st: EvalState, min_cap: u64) -> Vec<ScopeEntry> {
+    if !st.free_frames.is_empty() {
+        let f = st.free_frames.pop() catch { NotFound {} => Vec.with_capacity(min_cap) }
+        f.clear()
+        f
+    } else {
+        Vec.with_capacity(min_cap)
+    }
+}
+
 priv fn scope_push(mut st: EvalState) {
-    st.scopes.push([])
+    let f = scope_alloc_frame(mut st, 4u64)
+    st.scopes.push(move f)
 }
 
 priv fn scope_pop(mut st: EvalState) {
-    let _ = st.scopes.pop() catch { NotFound {} => [] }
+    if st.scopes.len() > st.scope_base {
+        let f = st.scopes.pop() catch { NotFound {} => return }
+        if st.free_frames.len() < 16u64 {
+            f.clear()
+            st.free_frames.push(move f)
+        }
+    }
 }
 
 priv fn scope_set(mut st: EvalState, name: str, move val: Value) {
-    if st.scopes.is_empty() {
-        st.scopes.push([])
+    if st.scopes.len() <= st.scope_base {
+        scope_push(mut st)
     }
     let top: u64 = st.scopes.len() - 1u64
     let n: u64 = st.scopes[top].len()
-    for i in 0..n {
+    for i in 0u64..n {
         if st.scopes[top][i].key == name {
-            st.scopes[top][i].value = move val
+            st.scopes[top][i].val = .Owned(move val)
             return
         }
     }
-    st.scopes[top].push(MapEntry { key: name.clone(), value: move val })
+    st.scopes[top].push(ScopeEntry { key: name.clone(), val: .Owned(move val) })
 }
 
-priv fn scope_lookup(st: EvalState, name: str) -> Value {
+priv fn scope_is_shadowed(st: EvalState, name: str) -> bool {
     let i: u64 = st.scopes.len()
-    while i > 0u64 {
+    while i > st.scope_base {
         i -= 1u64
-        for e in st.scopes[i] {
-            if e.key == name {
-                return e.value.clone()
+        let n: u64 = st.scopes[i].len()
+        for j in 0u64..n {
+            if st.scopes[i][j].key == name {
+                return true
             }
         }
     }
-    .Undefined
+    if st.active_macro is .Some(mid) {
+        if mid < st.macros.len() {
+            let cn: u64 = st.macros[mid].closure.len()
+            for j in 0u64..cn {
+                if st.macros[mid].closure[j].key == name {
+                    return true
+                }
+            }
+        }
+    }
+    false
 }
 
-priv fn scope_snapshot(st: EvalState) -> Vec<MapEntry> {
+/// Borrow a variable from the active scope chain, active macro closure, or root context without cloning.
+priv fn scope_lookup_view(st: EvalState, ctx: Value, name: str) -> Option<view Value> from { st, ctx } {
+    let i: u64 = st.scopes.len()
+    while i > st.scope_base {
+        i -= 1u64
+        let n: u64 = st.scopes[i].len()
+        for j in 0u64..n {
+            if st.scopes[i][j].key == name {
+                match st.scopes[i][j].val {
+                    .Owned(v) => return .Some(v),
+                    .RootSeqElem { root_idx, elem_idx } => {
+                        return root_seq_elem_view(ctx, root_idx, elem_idx)
+                    },
+                    .LoopOwnedElem { loop_idx, elem_idx } => {
+                        if loop_idx < st.loops.len() {
+                            if st.loops[loop_idx].source is .Owned(items) {
+                                if elem_idx < items.len() {
+                                    return .Some(items[elem_idx])
+                                }
+                            }
+                        }
+                        return .None
+                    },
+                }
+            }
+        }
+    }
+    if st.active_macro is .Some(mid) {
+        if mid < st.macros.len() {
+            let cn: u64 = st.macros[mid].closure.len()
+            for j in 0u64..cn {
+                if st.macros[mid].closure[j].key == name {
+                    return .Some(st.macros[mid].closure[j].value)
+                }
+            }
+        }
+    }
+    ctx.get_view(name)
+}
+
+priv fn scope_lookup(st: EvalState, ctx: Value, name: str) -> Value {
+    match scope_lookup_view(st, ctx, name) {
+        .Some(v) => v.to_owned(),
+        .None => .Undefined,
+    }
+}
+
+priv fn scope_val_clone(st: EvalState, ctx: Value, sv: ScopeVal) -> Value {
+    match sv {
+        .Owned(v) => v.clone(),
+        .RootSeqElem { root_idx, elem_idx } => {
+            match root_seq_elem_view(ctx, root_idx, elem_idx) {
+                .Some(v) => v.to_owned(),
+                .None => .Undefined,
+            }
+        },
+        .LoopOwnedElem { loop_idx, elem_idx } => {
+            if loop_idx < st.loops.len() {
+                if st.loops[loop_idx].source is .Owned(items) {
+                    if elem_idx < items.len() {
+                        return items[elem_idx].clone()
+                    }
+                }
+            }
+            .Undefined
+        },
+    }
+}
+
+/// Snapshot only lexical local scopes (and enclosing macro closure if nested) — excludes immutable root `ctx`.
+priv fn scope_snapshot_locals(st: EvalState, ctx: Value) -> Vec<MapEntry> {
     let out: Vec<MapEntry> = []
-    for frame in st.scopes {
-        for e in frame {
-            let replaced: bool = for j in 0..out.len() {
+    if st.active_macro is .Some(mid) {
+        if mid < st.macros.len() {
+            for e in st.macros[mid].closure {
+                out.push(e.clone())
+            }
+        }
+    }
+    for idx in st.scope_base..st.scopes.len() {
+        for e in st.scopes[idx] {
+            let val_cloned = scope_val_clone(st, ctx, e.val)
+            let replaced: bool = for j in 0u64..out.len() {
                 if out[j].key == e.key {
-                    out[j].value = e.value.clone()
+                    out[j].value = val_cloned.clone()
                     break true
                 }
             } else {
                 false
             }
             if !replaced {
-                out.push(e.clone())
+                out.push(MapEntry { key: e.key.clone(), value: move val_cloned })
             }
         }
     }
     out
+}
+
+/// Snapshot full visible scope including root `ctx` (used by `debug()`).
+priv fn scope_snapshot_all(st: EvalState, ctx: Value) -> Vec<MapEntry> {
+    let out: Vec<MapEntry> = match ctx {
+        .Map(entries) => entries.clone(),
+        _ => [],
+    }
+    let locals = scope_snapshot_locals(st, ctx)
+    for e in move locals {
+        let replaced: bool = for j in 0u64..out.len() {
+            if out[j].key == e.key {
+                out[j].value = e.value.clone()
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            out.push(move e)
+        }
+    }
+    out
+}
+
+/// Pure, non-failing zero-copy resolver for `Const`, existing `Var`, and existing `Var.attr`
+/// (returns `.None` for undefined values, `loop.*`, or general expressions so callers fall back cleanly).
+priv fn resolve_fast_view(st: EvalState, ctx: Value, expr: Expr) -> Option<view Value> from { st, ctx, expr } {
+    match expr.kind {
+        .Const(v) => {
+            if v is .Undefined | .SilentUndefined { .None } else { .Some(v) }
+        },
+        .Var(name) => {
+            if name == "loop" {
+                return .None
+            }
+            match scope_lookup_view(st, ctx, name) {
+                .Some(v) => if v is .Undefined | .SilentUndefined { .None } else { .Some(v) },
+                .None => .None,
+            }
+        },
+        .GetAttr { expr: inner, name: attr } => {
+            if inner.kind is .Var(vname) && vname != "loop" {
+                match scope_lookup_view(st, ctx, vname) {
+                    .Some(obj) => {
+                        match obj {
+                            .Map(entries) => {
+                                for j in 0u64..entries.len() {
+                                    if entries[j].key == attr {
+                                        if !(entries[j].value is .Undefined | .SilentUndefined) {
+                                            return .Some(entries[j].value)
+                                        }
+                                        return .None
+                                    }
+                                }
+                                .None
+                            },
+                            .Namespace(ns_id) => {
+                                if ns_id < st.namespaces.len() {
+                                    for j in 0u64..st.namespaces[ns_id].entries.len() {
+                                        if st.namespaces[ns_id].entries[j].key == attr {
+                                            if !(st.namespaces[ns_id].entries[j].value is .Undefined | .SilentUndefined) {
+                                                return .Some(st.namespaces[ns_id].entries[j].value)
+                                            }
+                                            return .None
+                                        }
+                                    }
+                                }
+                                .None
+                            },
+                            _ => .None,
+                        }
+                    },
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
 }
 
 priv fn namespace_set_attr(mut st: EvalState, id: u64, key: str, move val: Value) fails { Error } {
@@ -184,7 +478,7 @@ priv fn namespace_set_attr(mut st: EvalState, id: u64, key: str, move val: Value
         fail make_error(.InvalidOperation, "invalid namespace reference")
     }
     let n: u64 = st.namespaces[id].entries.len()
-    for i in 0..n {
+    for i in 0u64..n {
         if st.namespaces[id].entries[i].key == key {
             st.namespaces[id].entries[i].value = move val
             return
@@ -193,7 +487,7 @@ priv fn namespace_set_attr(mut st: EvalState, id: u64, key: str, move val: Value
     st.namespaces[id].entries.push(MapEntry { key: key.clone(), value: move val })
 }
 
-priv fn assign_target(mut st: EvalState, target: AssignTarget, move val: Value) fails { Error } {
+priv fn assign_target(mut st: EvalState, target: AssignTarget, move val: Value, ctx: Value) fails { Error } {
     match target {
         .Var(name) => scope_set(mut st, name, move val),
         .Attr { root, attrs } => {
@@ -201,9 +495,20 @@ priv fn assign_target(mut st: EvalState, target: AssignTarget, move val: Value) 
                 scope_set(mut st, root, move val)
                 return
             }
-            let cur = scope_lookup(st, root)
+            // Fast path: single-level `ns.field = val` reads namespace id by view (zero clone).
+            if attrs.len() == 1u64 {
+                let ns_opt: Option<u64> = match scope_lookup_view(st, ctx, root) {
+                    .Some(.Namespace(ns_id)) => .Some(ns_id),
+                    _ => .None,
+                }
+                if ns_opt is .Some(ns_id) {
+                    namespace_set_attr(mut st, ns_id, attrs[0], move val)?
+                    return
+                }
+            }
+            let cur = scope_lookup(st, ctx, root)
             let last_idx: u64 = attrs.len() - 1u64
-            for i in 0..last_idx {
+            for i in 0u64..last_idx {
                 cur = val_get_attr(cur, attrs[i], st.namespaces.view_of(), st.config.undefined_behavior)?
             }
             match cur {
@@ -218,7 +523,6 @@ priv fn assign_target(mut st: EvalState, target: AssignTarget, move val: Value) 
             let items: Vec<Value> = match val {
                 .Seq(xs) => xs.clone(),
                 .Map(entries) => {
-                    // Support unpacking groupby tuples `(grouper, list)` as well as 2-element iterables
                     let has_grouper: bool = false
                     let has_list: bool = false
                     let g_val: Value = .Undefined
@@ -251,8 +555,8 @@ priv fn assign_target(mut st: EvalState, target: AssignTarget, move val: Value) 
                     "cannot unpack sequence of length ${items.len()} into ${subtargets.len()} target(s)",
                 )
             }
-            for i in 0..subtargets.len() {
-                assign_target(mut st, subtargets[i], items[i].clone())?
+            for i in 0u64..subtargets.len() {
+                assign_target(mut st, subtargets[i], items[i].clone(), ctx)?
             }
         },
     }
@@ -269,8 +573,12 @@ priv fn resolve_auto_escape(config: Config, filename: str) -> AutoEscape {
     }
 }
 
-priv fn load_template_ast(st: EvalState, name: str) -> TemplateAst needs { TemplateLoader } fails { Error } {
-    if st.env_templates.get_cloned_str(name) is .Some(ast) {
+priv fn load_template_ast(
+    st: EvalState,
+    env_templates: std.SecureMap<str, TemplateAst>,
+    name: str,
+) -> TemplateAst needs { TemplateLoader } fails { Error } {
+    if env_templates.get_cloned_str(name) is .Some(ast) {
         return ast
     }
     match TemplateLoader.load(name)? {
@@ -280,7 +588,7 @@ priv fn load_template_ast(st: EvalState, name: str) -> TemplateAst needs { Templ
 }
 
 priv fn blocks_append(mut st: EvalState, name: str, move layer: BlockLayer) {
-    for i in 0..st.blocks.len() {
+    for i in 0u64..st.blocks.len() {
         if st.blocks[i].name == name {
             st.blocks[i].layers.push(move layer)
             return
@@ -292,7 +600,7 @@ priv fn blocks_append(mut st: EvalState, name: str, move layer: BlockLayer) {
 }
 
 priv fn blocks_find_idx(st: EvalState, name: str) -> Option<u64> {
-    for i in 0..st.blocks.len() {
+    for i in 0u64..st.blocks.len() {
         if st.blocks[i].name == name {
             return .Some(i)
         }
@@ -332,7 +640,9 @@ priv fn render_block_at(
     mut st: EvalState,
     name: str,
     layer_idx: u64,
-    mut out: str,
+    ctx: Value,
+    env_templates: std.SecureMap<str, TemplateAst>,
+    mut out: std.text.Builder,
 ) needs { TemplateLoader } fails { Error } {
     eval_enter_depth(mut st)?
     defer { st.depth -= 1u64 }
@@ -359,15 +669,33 @@ priv fn render_block_at(
         st.auto_escape = prev_ae
         st.filename = prev_file
     }
-    let _ = eval_stmts(mut st, layer.body.view_of(), mut out)?
+    let _ = eval_stmts(mut st, layer.body.view_of(), ctx, env_templates, mut out)?
 }
 
 // ============================================================================
 // Loop Object Helpers
 // ============================================================================
 
-priv fn loop_get_attr(st: EvalState, attr: str) -> Value {
-    if st.loops.is_empty() {
+priv fn loop_item_clone_at(st: EvalState, ctx: Value, frame_idx: u64, item_idx: u64) -> Value {
+    match st.loops[frame_idx].source {
+        .RootSeq { root_idx } => {
+            match root_seq_elem_view(ctx, root_idx, item_idx) {
+                .Some(v) => v.to_owned(),
+                .None => .Undefined,
+            }
+        },
+        .Owned(items) => {
+            if item_idx < items.len() {
+                items[item_idx].clone()
+            } else {
+                .Undefined
+            }
+        },
+    }
+}
+
+priv fn loop_get_attr(st: EvalState, ctx: Value, attr: str) -> Value {
+    if st.loops.len() <= st.loop_base {
         return .Undefined
     }
     let top = st.loops.len() - 1u64
@@ -378,6 +706,10 @@ priv fn loop_get_attr(st: EvalState, attr: str) -> Value {
         .Int((idx + 1u64).to_i64())
     } else if attr == "index0" {
         .Int(idx.to_i64())
+    } else if attr == "first" {
+        .Bool(idx == 0u64)
+    } else if attr == "last" {
+        .Bool(len == 0u64 || idx + 1u64 == len)
     } else if attr == "length" {
         .Int(len.to_i64())
     } else if attr == "revindex" {
@@ -386,23 +718,19 @@ priv fn loop_get_attr(st: EvalState, attr: str) -> Value {
     } else if attr == "revindex0" {
         let rev: u64 = if len > idx + 1u64 { len - idx - 1u64 } else { 0u64 }
         .Int(rev.to_i64())
-    } else if attr == "first" {
-        .Bool(idx == 0u64)
-    } else if attr == "last" {
-        .Bool(len == 0u64 || idx + 1u64 == len)
     } else if attr == "depth" {
         .Int((depth0 + 1u64).to_i64())
     } else if attr == "depth0" {
         .Int(depth0.to_i64())
     } else if attr == "previtem" {
-        if idx > 0u64 && idx - 1u64 < st.loops[top].items.len() {
-            st.loops[top].items[idx - 1u64].clone()
+        if idx > 0u64 {
+            loop_item_clone_at(st, ctx, top, idx - 1u64)
         } else {
             .Undefined
         }
     } else if attr == "nextitem" {
-        if idx + 1u64 < st.loops[top].items.len() {
-            st.loops[top].items[idx + 1u64].clone()
+        if idx + 1u64 < len {
+            loop_item_clone_at(st, ctx, top, idx + 1u64)
         } else {
             .Undefined
         }
@@ -411,8 +739,55 @@ priv fn loop_get_attr(st: EvalState, attr: str) -> Value {
     }
 }
 
+priv fn loop_emit_attr_builder(
+    st: EvalState,
+    ctx: Value,
+    attr: str,
+    mode: AutoEscape,
+    undef: UndefinedBehavior,
+    mut out: std.text.Builder,
+) fails { Error } {
+    if st.loops.len() > st.loop_base && !(mode is .Json) {
+        let top = st.loops.len() - 1u64
+        let idx: u64 = st.loops[top].index0
+        let len: u64 = st.loops[top].length
+        if attr == "index" {
+            out.push_u64(idx + 1u64)
+            return
+        } else if attr == "index0" {
+            out.push_u64(idx)
+            return
+        } else if attr == "length" {
+            out.push_u64(len)
+            return
+        } else if attr == "first" {
+            out.push_str(if idx == 0u64 { "True" } else { "False" })
+            return
+        } else if attr == "last" {
+            out.push_str(if len == 0u64 || idx + 1u64 == len { "True" } else { "False" })
+            return
+        } else if attr == "depth" {
+            out.push_u64(st.loops[top].depth0 + 1u64)
+            return
+        } else if attr == "depth0" {
+            out.push_u64(st.loops[top].depth0)
+            return
+        } else if attr == "revindex" {
+            let rev: u64 = if len > idx { len - idx } else { 0u64 }
+            out.push_u64(rev)
+            return
+        } else if attr == "revindex0" {
+            let rev: u64 = if len > idx + 1u64 { len - idx - 1u64 } else { 0u64 }
+            out.push_u64(rev)
+            return
+        }
+    }
+    let v = loop_get_attr(st, ctx, attr)
+    write_escaped_builder(mut out, mode, v, undef)?
+}
+
 priv fn loop_call_method(mut st: EvalState, method: str, args: EvalArgs) -> Value fails { Error } {
-    if st.loops.is_empty() {
+    if st.loops.len() <= st.loop_base {
         fail make_error(.InvalidOperation, "cannot call loop.$method outside of a loop")
     }
     let top = st.loops.len() - 1u64
@@ -435,7 +810,7 @@ priv fn loop_call_method(mut st: EvalState, method: str, args: EvalArgs) -> Valu
                 if prev.len() != args.pos.len() {
                     false
                 } else {
-                    for i in 0..prev.len() {
+                    for i in 0u64..prev.len() {
                         if !val_eq(prev[i], args.pos[i]) {
                             break false
                         }
@@ -537,7 +912,7 @@ priv fn builtin_namespace(mut st: EvalState, args: EvalArgs) -> Value fails { Er
     if args.pos.len() > 1u64 {
         fail make_error(.TooManyArguments, "namespace() takes at most 1 positional argument")
     }
-    let entries: Vec<MapEntry> = []
+    let entries: Vec<MapEntry> = Vec.with_capacity(args.kwargs.len() + 2u64)
     if args.pos.len() == 1u64 {
         match args.pos[0] {
             .Map(es) => {
@@ -555,7 +930,7 @@ priv fn builtin_namespace(mut st: EvalState, args: EvalArgs) -> Value fails { Er
         }
     }
     for kw in args.kwargs {
-        let replaced: bool = for i in 0..entries.len() {
+        let replaced: bool = for i in 0u64..entries.len() {
             if entries[i].key == kw.name {
                 entries[i].value = kw.value.clone()
                 break true
@@ -572,14 +947,10 @@ priv fn builtin_namespace(mut st: EvalState, args: EvalArgs) -> Value fails { Er
     .Namespace(id)
 }
 
-priv fn builtin_debug(st: EvalState, args: EvalArgs) -> Value {
+priv fn builtin_debug(st: EvalState, ctx: Value, args: EvalArgs) -> Value {
     if args.pos.is_empty() {
-        let snap = scope_snapshot(st)
-        let mb = Value.map()
-        for e in snap {
-            mb.set(e.key, e.value.clone())
-        }
-        .Str(mb.finish().to_repr_str())
+        let snap = scope_snapshot_all(st, ctx)
+        .Str(Value.Map(move snap).to_repr_str())
     } else if args.pos.len() == 1u64 {
         .Str(args.pos[0].to_repr_str())
     } else {
@@ -604,7 +975,7 @@ priv fn eval_pycompat_method(
                 } else {
                     s.trim()
                 }
-                wrap_safety(res, safe)
+                wrap_safety(move res, safe)
             } else if method == "lstrip" {
                 if args.pos.len() == 1u64 {
                     let (ch, _) = val_to_str_checked(args.pos[0], undef)?
@@ -627,14 +998,14 @@ priv fn eval_pycompat_method(
                     }
                     let out: str = ""
                     for k in 0u64..end { out.push(chars[k]) }
-                    wrap_safety(out, safe)
+                    wrap_safety(move out, safe)
                 } else {
                     wrap_safety(std.text.trim_end(s), safe)
                 }
             } else if method == "lower" {
-                wrap_safety(std.text.lower(s), safe)
+                wrap_safety(str_lower_fast(s), safe)
             } else if method == "upper" {
-                wrap_safety(std.text.upper(s), safe)
+                wrap_safety(str_upper_fast(s), safe)
             } else if method == "title" {
                 .Str(filter_title(s))
             } else if method == "capitalize" {
@@ -688,17 +1059,26 @@ priv fn eval_pycompat_method(
                 if args.pos.is_empty() || args.pos.len() > 2u64 {
                     fail make_error(.InvalidOperation, "dict.get() expects 1 or 2 arguments")
                 }
-                let key = args.pos[0].to_display_str()
-                for e in entries {
-                    if e.key == key { return e.value.clone() }
+                match args.pos[0].as_str_view() {
+                    .Some(key) => {
+                        for e in entries {
+                            if e.key == key { return e.value.clone() }
+                        }
+                    },
+                    .None => {
+                        let key = args.pos[0].to_display_str()
+                        for e in entries {
+                            if e.key == key { return e.value.clone() }
+                        }
+                    },
                 }
                 if args.pos.len() == 2u64 { args.pos[1].clone() } else { .None }
             } else if method == "keys" {
-                let out: Vec<Value> = []
+                let out: Vec<Value> = Vec.with_capacity(entries.len())
                 for e in entries { out.push(.Str(e.key.clone())) }
                 .Seq(move out)
             } else if method == "values" {
-                let out: Vec<Value> = []
+                let out: Vec<Value> = Vec.with_capacity(entries.len())
                 for e in entries { out.push(e.value.clone()) }
                 .Seq(move out)
             } else if method == "items" {
@@ -720,121 +1100,342 @@ priv fn eval_pycompat_method(
 }
 
 // ============================================================================
-// Macro Calling
+// Macro Calling (Zero-Clone Non-Reentrant Execution + Direct Output)
 // ============================================================================
+
+priv fn expr_may_reenter(e: Expr) -> bool {
+    match e.kind {
+        .Call { .. } => true,
+        .Unary { expr, .. } => expr_may_reenter(expr),
+        .Binary { left, right, .. } => expr_may_reenter(left) || expr_may_reenter(right),
+        .Compare { left, ops } => {
+            if expr_may_reenter(left) { return true }
+            for p in ops {
+                if expr_may_reenter(p.rhs) { return true }
+            }
+            false
+        },
+        .IfExpr { cond, true_expr, false_expr } => {
+            if expr_may_reenter(cond) || expr_may_reenter(true_expr) { return true }
+            match false_expr { .Some(fe) => expr_may_reenter(fe), .None => false }
+        },
+        .Filter { expr, args, .. } => {
+            if expr is .Some(inner) && expr_may_reenter(inner) { return true }
+            for a in args {
+                let hit = match a {
+                    .Pos(ae) | .PosSplat(ae) | .KwargSplat(ae) => expr_may_reenter(ae),
+                    .Kwarg { value, .. } => expr_may_reenter(value),
+                }
+                if hit { return true }
+            }
+            false
+        },
+        .Test { expr, args, .. } => {
+            if expr_may_reenter(expr) { return true }
+            for a in args {
+                let hit = match a {
+                    .Pos(ae) | .PosSplat(ae) | .KwargSplat(ae) => expr_may_reenter(ae),
+                    .Kwarg { value, .. } => expr_may_reenter(value),
+                }
+                if hit { return true }
+            }
+            false
+        },
+        .GetAttr { expr, .. } => expr_may_reenter(expr),
+        .GetItem { expr, index } => expr_may_reenter(expr) || expr_may_reenter(index),
+        .Slice { expr, start, stop, step } => {
+            if expr_may_reenter(expr) { return true }
+            if start is .Some(s) && expr_may_reenter(s) { return true }
+            if stop is .Some(s) && expr_may_reenter(s) { return true }
+            if step is .Some(s) && expr_may_reenter(s) { return true }
+            false
+        },
+        .List(items) => {
+            for it in items {
+                if expr_may_reenter(it) { return true }
+            }
+            false
+        },
+        .Map(entries) => {
+            for en in entries {
+                if expr_may_reenter(en.key) || expr_may_reenter(en.value) { return true }
+            }
+            false
+        },
+        .Var(_) | .Const(_) => false,
+    }
+}
+
+priv fn stmts_may_reenter(stmts: [Stmt]) -> bool {
+    for s in stmts {
+        let hit: bool = match s.kind {
+            .EmitRaw(_) | .Break | .Continue => false,
+            .EmitExpr(e) | .Do { expr: e } => expr_may_reenter(e),
+            .If { cond, true_body, false_body } => {
+                expr_may_reenter(cond)
+                    || stmts_may_reenter(true_body.view_of())
+                    || stmts_may_reenter(false_body.view_of())
+            },
+            .For { iter, filter_expr, body, else_body, .. } => {
+                expr_may_reenter(iter)
+                    || (filter_expr is .Some(fe) && expr_may_reenter(fe))
+                    || stmts_may_reenter(body.view_of())
+                    || stmts_may_reenter(else_body.view_of())
+            },
+            .Set { value, .. } => expr_may_reenter(value),
+            .SetBlock { filter, body, .. } => {
+                (filter is .Some(fe) && expr_may_reenter(fe)) || stmts_may_reenter(body.view_of())
+            },
+            .With { bindings, body } => {
+                let b_hit: bool = for b in bindings {
+                    if expr_may_reenter(b.value) { break true }
+                } else {
+                    false
+                }
+                b_hit || stmts_may_reenter(body.view_of())
+            },
+            .FilterBlock { filter, body } => {
+                expr_may_reenter(filter) || stmts_may_reenter(body.view_of())
+            },
+            .AutoEscape { mode, body } => {
+                expr_may_reenter(mode) || stmts_may_reenter(body.view_of())
+            },
+            .Macro { .. } | .CallBlock { .. } | .Extends { .. } | .Block { .. }
+            | .Include { .. } | .Import { .. } | .FromImport { .. } => true,
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// Execute macro `macro_id` with a pre-built parameter frame, writing output directly into `mut out`.
+priv fn run_macro_frame_into(
+    mut st: EvalState,
+    macro_id: u64,
+    move param_frame: Vec<ScopeEntry>,
+    ctx: Value,
+    env_templates: std.SecureMap<str, TemplateAst>,
+    mut out: std.text.Builder,
+) needs { TemplateLoader } fails { Error } {
+    eval_enter_depth(mut st)?
+    defer { st.depth -= 1u64 }
+
+    let prev_scope_base: u64 = st.scope_base
+    let prev_loop_base: u64 = st.loop_base
+    let prev_macro: Option<u64> = st.active_macro
+    let prev_ae: AutoEscape = st.auto_escape
+    let diff_file: bool = st.filename != st.macros[macro_id].filename
+    let prev_file: str = if diff_file {
+        std.mem.replace(mut st.filename, st.macros[macro_id].filename.clone())
+    } else {
+        ""
+    }
+    let may_reenter: bool = st.macros[macro_id].may_reenter
+
+    st.scope_base = st.scopes.len()
+    st.loop_base = st.loops.len()
+    st.active_macro = .Some(macro_id)
+    st.auto_escape = st.macros[macro_id].auto_escape
+    st.scopes.push(move param_frame)
+
+    defer {
+        scope_pop(mut st)
+        st.scope_base = prev_scope_base
+        st.loop_base = prev_loop_base
+        st.active_macro = prev_macro
+        st.auto_escape = prev_ae
+        if diff_file {
+            st.filename = prev_file
+        }
+    }
+
+    if !may_reenter {
+        let body = std.mem.take(mut st.macros[macro_id].body)
+        defer { st.macros[macro_id].body = move body }
+        let _ = eval_stmts(mut st, body.view_of(), ctx, env_templates, mut out)?
+    } else {
+        let body = st.macros[macro_id].body.clone()
+        let _ = eval_stmts(mut st, body.view_of(), ctx, env_templates, mut out)?
+    }
+}
+
+/// Bind evaluated `args` to macro `macro_id`'s parameters and write rendered output directly into `mut out`.
+priv fn call_macro_into(
+    mut st: EvalState,
+    macro_id: u64,
+    move args: EvalArgs,
+    caller_id: Option<u64>,
+    ctx: Value,
+    env_templates: std.SecureMap<str, TemplateAst>,
+    mut out: std.text.Builder,
+) needs { TemplateLoader } fails { Error } {
+    if macro_id >= st.macros.len() {
+        fail make_error(.InvalidOperation, "invalid macro reference")
+    }
+    let param_count: u64 = st.macros[macro_id].params.len()
+    let def_count: u64 = st.macros[macro_id].default_vals.len()
+    let req_count: u64 = param_count - def_count
+
+    if args.pos.len() > param_count {
+        let mname: view str = st.macros[macro_id].name
+        fail make_error(.TooManyArguments, "macro '$mname' takes at most $param_count argument(s)")
+    }
+
+    let param_frame = scope_alloc_frame(mut st, param_count + 1u64)
+
+    if args.kwargs.is_empty() {
+        let i: u64 = 0u64
+        for v in move args.pos {
+            param_frame.push(ScopeEntry { key: st.macros[macro_id].params[i].clone(), val: .Owned(move v) })
+            i += 1u64
+        }
+        while i < param_count {
+            let dv: Value = if i >= req_count {
+                st.macros[macro_id].default_vals[i - req_count].clone()
+            } else {
+                .Undefined
+            }
+            param_frame.push(ScopeEntry { key: st.macros[macro_id].params[i].clone(), val: .Owned(move dv) })
+            i += 1u64
+        }
+    } else {
+        let bound: Vec<Option<Value>> = Vec.with_capacity(param_count)
+        for _ in 0u64..param_count { bound.push(.None) }
+        for i in 0u64..args.pos.len() {
+            bound[i] = .Some(args.pos[i].clone())
+        }
+        for kw in args.kwargs {
+            let found: bool = for i in 0u64..param_count {
+                if st.macros[macro_id].params[i] == kw.name {
+                    if bound[i] is .Some(_) {
+                        let mname: view str = st.macros[macro_id].name
+                        fail make_error(.TooManyArguments, "duplicate argument '${kw.name}' for macro '$mname'")
+                    }
+                    bound[i] = .Some(kw.value.clone())
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                let mname: view str = st.macros[macro_id].name
+                fail make_error(.TooManyArguments, "unknown keyword argument '${kw.name}' for macro '$mname'")
+            }
+        }
+        let i: u64 = 0u64
+        for bv in move bound {
+            let fv: Value = match move bv {
+                .Some(v) => v,
+                .None => {
+                    if i >= req_count {
+                        st.macros[macro_id].default_vals[i - req_count].clone()
+                    } else {
+                        .Undefined
+                    }
+                },
+            }
+            param_frame.push(ScopeEntry { key: st.macros[macro_id].params[i].clone(), val: .Owned(move fv) })
+            i += 1u64
+        }
+    }
+
+    if caller_id is .Some(cid) {
+        param_frame.push(ScopeEntry { key: "caller", val: .Owned(.Macro(cid)) })
+    }
+
+    run_macro_frame_into(mut st, macro_id, move param_frame, ctx, env_templates, mut out)?
+}
+
+/// Fast path for calling a macro with raw AST arguments directly into `mut out`
+/// (bypasses `EvalArgs` allocation when all arguments are positional).
+priv fn call_macro_raw_into(
+    mut st: EvalState,
+    macro_id: u64,
+    raw_args: [CallArg],
+    caller_id: Option<u64>,
+    ctx: Value,
+    env_templates: std.SecureMap<str, TemplateAst>,
+    mut out: std.text.Builder,
+) needs { TemplateLoader } fails { Error } {
+    if macro_id >= st.macros.len() {
+        fail make_error(.InvalidOperation, "invalid macro reference")
+    }
+    let all_pos: bool = for a in raw_args {
+        if !(a is .Pos(_)) { break false }
+    } else {
+        true
+    }
+    if !all_pos {
+        let ea = eval_call_args(mut st, raw_args, ctx, env_templates)?
+        call_macro_into(mut st, macro_id, move ea, caller_id, ctx, env_templates, mut out)?
+        return
+    }
+    let param_count: u64 = st.macros[macro_id].params.len()
+    let def_count: u64 = st.macros[macro_id].default_vals.len()
+    let req_count: u64 = param_count - def_count
+    if raw_args.len() > param_count {
+        let mname: view str = st.macros[macro_id].name
+        fail make_error(.TooManyArguments, "macro '$mname' takes at most $param_count argument(s)")
+    }
+    let param_frame = scope_alloc_frame(mut st, param_count + 1u64)
+    for i in 0u64..raw_args.len() {
+        if raw_args[i] is .Pos(arg_expr) {
+            let v = eval_expr_node(mut st, arg_expr, ctx, env_templates)?
+            param_frame.push(ScopeEntry { key: st.macros[macro_id].params[i].clone(), val: .Owned(move v) })
+        }
+    }
+    let i: u64 = raw_args.len()
+    while i < param_count {
+        let dv: Value = if i >= req_count {
+            st.macros[macro_id].default_vals[i - req_count].clone()
+        } else {
+            .Undefined
+        }
+        param_frame.push(ScopeEntry { key: st.macros[macro_id].params[i].clone(), val: .Owned(move dv) })
+        i += 1u64
+    }
+    if caller_id is .Some(cid) {
+        param_frame.push(ScopeEntry { key: "caller", val: .Owned(.Macro(cid)) })
+    }
+    run_macro_frame_into(mut st, macro_id, move param_frame, ctx, env_templates, mut out)?
+}
 
 priv fn call_macro(
     mut st: EvalState,
     macro_id: u64,
-    args: EvalArgs,
+    move args: EvalArgs,
     caller_id: Option<u64>,
+    ctx: Value,
+    env_templates: std.SecureMap<str, TemplateAst>,
 ) -> Value needs { TemplateLoader } fails { Error } {
-    eval_enter_depth(mut st)?
-    defer { st.depth -= 1u64 }
-
     if macro_id >= st.macros.len() {
         fail make_error(.InvalidOperation, "invalid macro reference")
     }
-    let m = st.macros[macro_id].clone()
-    let param_count: u64 = m.params.len()
-    let def_count: u64 = m.default_vals.len()
-    let req_count: u64 = param_count - def_count
-
-    if args.pos.len() > param_count {
-        fail make_error(.TooManyArguments, "macro '${m.name}' takes at most $param_count argument(s)")
-    }
-
-    let bound: Vec<Option<Value>> = Vec.with_capacity(param_count)
-    for _ in 0..param_count { bound.push(.None) }
-
-    for i in 0..args.pos.len() {
-        bound[i] = .Some(args.pos[i].clone())
-    }
-    for kw in args.kwargs {
-        let found: bool = for i in 0..param_count {
-            if m.params[i] == kw.name {
-                if bound[i] is .Some(_) {
-                    fail make_error(.TooManyArguments, "duplicate argument '${kw.name}' for macro '${m.name}'")
-                }
-                bound[i] = .Some(kw.value.clone())
-                break true
-            }
-        } else {
-            false
-        }
-        if !found {
-            fail make_error(.TooManyArguments, "unknown keyword argument '${kw.name}' for macro '${m.name}'")
-        }
-    }
-
-    let final_vals: Vec<Value> = Vec.with_capacity(param_count)
-    for i in 0..param_count {
-        match bound[i] {
-            .Some(v) => final_vals.push(v.clone()),
-            .None => {
-                if i >= req_count {
-                    final_vals.push(m.default_vals[i - req_count].clone())
-                } else {
-                    final_vals.push(.Undefined)
-                }
-            },
-        }
-    }
-
-    let saved_scopes = std.mem.take(mut st.scopes)
-    let saved_loops = std.mem.take(mut st.loops)
-    let prev_ae = st.auto_escape
-    let prev_file = st.filename.clone()
-
-    let macro_scope: Vec<MapEntry> = m.closure.clone()
-    // Ensure self-recursion always sees this macro
-    let set_self: bool = for i in 0..macro_scope.len() {
-        if macro_scope[i].key == m.name {
-            macro_scope[i].value = .Macro(macro_id)
-            break true
-        }
-    } else {
-        false
-    }
-    if !set_self {
-        macro_scope.push(MapEntry { key: m.name.clone(), value: .Macro(macro_id) })
-    }
-    st.scopes.push(move macro_scope)
-    scope_push(mut st)
-    for i in 0..param_count {
-        scope_set(mut st, m.params[i], final_vals[i].clone())
-    }
-    if caller_id is .Some(cid) {
-        scope_set(mut st, "caller", .Macro(cid))
-    }
-    st.auto_escape = m.auto_escape
-    st.filename = m.filename.clone()
-
-    defer {
-        st.scopes = move saved_scopes
-        st.loops = move saved_loops
-        st.auto_escape = prev_ae
-        st.filename = prev_file
-    }
-
-    let buf: str = ""
-    let _ = eval_stmts(mut st, m.body.view_of(), mut buf)?
-    if !(m.auto_escape is .None) { .SafeStr(buf) } else { .Str(buf) }
+    let macro_ae = st.macros[macro_id].auto_escape
+    let buf = std.text.Builder.with_capacity(64u64)
+    call_macro_into(mut st, macro_id, move args, caller_id, ctx, env_templates, mut buf)?
+    let text = buf.finish()
+    if !(macro_ae is .None) { .SafeStr(text) } else { .Str(text) }
 }
 
 // ============================================================================
 // Expression Evaluation
 // ============================================================================
 
-priv fn eval_call_args(mut st: EvalState, raw_args: [CallArg]) -> EvalArgs needs { TemplateLoader } fails { Error } {
-    let pos: Vec<Value> = []
+priv fn eval_call_args(
+    mut st: EvalState,
+    raw_args: [CallArg],
+    ctx: Value,
+    env_templates: std.SecureMap<str, TemplateAst>,
+) -> EvalArgs needs { TemplateLoader } fails { Error } {
+    let pos: Vec<Value> = Vec.with_capacity(raw_args.len())
     let kwargs: Vec<KwargEntry> = []
     for arg in raw_args {
         match arg {
-            .Pos(e) => pos.push(eval_expr_node(mut st, e)?),
+            .Pos(e) => pos.push(eval_expr_node(mut st, e, ctx, env_templates)?),
             .Kwarg { name, value } => {
-                let v = eval_expr_node(mut st, value)?
-                let replaced: bool = for i in 0..kwargs.len() {
+                let v = eval_expr_node(mut st, value, ctx, env_templates)?
+                let replaced: bool = for i in 0u64..kwargs.len() {
                     if kwargs[i].name == name {
                         kwargs[i].value = v.clone()
                         break true
@@ -847,18 +1448,18 @@ priv fn eval_call_args(mut st: EvalState, raw_args: [CallArg]) -> EvalArgs needs
                 }
             },
             .PosSplat(e) => {
-                let v = eval_expr_node(mut st, e)?
+                let v = eval_expr_node(mut st, e, ctx, env_templates)?
                 let items = val_to_iter_vec(v, st.namespaces.view_of(), st.config.undefined_behavior)?
                 for item in move items {
                     pos.push(move item)
                 }
             },
             .KwargSplat(e) => {
-                let v = eval_expr_node(mut st, e)?
+                let v = eval_expr_node(mut st, e, ctx, env_templates)?
                 match v {
                     .Map(entries) => {
                         for entry in entries {
-                            let replaced: bool = for i in 0..kwargs.len() {
+                            let replaced: bool = for i in 0u64..kwargs.len() {
                                 if kwargs[i].name == entry.key {
                                     kwargs[i].value = entry.value.clone()
                                     break true
@@ -890,14 +1491,16 @@ priv fn eval_filter_chain_on(
     mut st: EvalState,
     filter_expr: Expr,
     move input_val: Value,
+    ctx: Value,
+    env_templates: std.SecureMap<str, TemplateAst>,
 ) -> Value needs { TemplateLoader } fails { Error } {
     match filter_expr.kind {
         .Filter { name, expr, args } => {
             let target_val: Value = match expr {
-                .Some(inner) => eval_filter_chain_on(mut st, inner, move input_val)?,
+                .Some(inner) => eval_filter_chain_on(mut st, inner, move input_val, ctx, env_templates)?,
                 .None => move input_val,
             }
-            let ea = eval_call_args(mut st, args.view_of())?
+            let ea = eval_call_args(mut st, args.view_of(), ctx, env_templates)?
             eval_builtin_filter(mut st, name, target_val, ea.pos.view_of(), ea.kwargs.view_of())?
         },
         _ => fail make_error(.InvalidOperation, "expected filter expression"),
@@ -909,8 +1512,26 @@ priv fn eval_call(
     callee_expr: Expr,
     raw_args: [CallArg],
     caller_id: Option<u64>,
+    ctx: Value,
+    env_templates: std.SecureMap<str, TemplateAst>,
 ) -> Value needs { TemplateLoader } fails { Error } {
-    let ea = eval_call_args(mut st, raw_args)?
+    // Fast path for calling a known macro by name without intermediate `EvalArgs` when args are all positional.
+    if callee_expr.kind is .Var(fn_name) {
+        if fn_name != "super" && fn_name != "loop" {
+            let mid_opt: Option<u64> = match scope_lookup_view(st, ctx, fn_name) {
+                .Some(.Macro(mid)) => .Some(mid),
+                _ => .None,
+            }
+            if mid_opt is .Some(mid) {
+                let macro_ae = if mid < st.macros.len() { st.macros[mid].auto_escape } else { AutoEscape.None }
+                let buf = std.text.Builder.with_capacity(64u64)
+                call_macro_raw_into(mut st, mid, raw_args, caller_id, ctx, env_templates, mut buf)?
+                let text = buf.finish()
+                return if !(macro_ae is .None) { .SafeStr(text) } else { .Str(text) }
+            }
+        }
+    }
+    let ea = eval_call_args(mut st, raw_args, ctx, env_templates)?
     match callee_expr.kind {
         .Var(fn_name) => {
             if fn_name == "super" {
@@ -923,12 +1544,13 @@ priv fn eval_call(
                 let top = st.active_blocks.len() - 1u64
                 let bname = st.active_blocks[top].name.clone()
                 let next_layer = st.active_blocks[top].layer_idx + 1u64
-                let buf: str = ""
-                render_block_at(mut st, bname, next_layer, mut buf)?
-                return if !(st.auto_escape is .None) { .SafeStr(buf) } else { .Str(buf) }
+                let buf = std.text.Builder.with_capacity(128u64)
+                render_block_at(mut st, bname, next_layer, ctx, env_templates, mut buf)?
+                let text = buf.finish()
+                return if !(st.auto_escape is .None) { .SafeStr(text) } else { .Str(text) }
             }
             if fn_name == "loop" {
-                if st.loops.is_empty() {
+                if st.loops.len() <= st.loop_base {
                     fail make_error(.InvalidOperation, "cannot call loop() outside of a loop")
                 }
                 let top = st.loops.len() - 1u64
@@ -943,23 +1565,25 @@ priv fn eval_call(
                 let body = st.loops[top].body.clone()
                 let else_body = st.loops[top].else_body.clone()
                 let next_depth = st.loops[top].depth0 + 1u64
-                let buf: str = ""
+                let buf = std.text.Builder.with_capacity(128u64)
                 eval_for_loop(
                     mut st,
                     target,
                     ea.pos[0].clone(),
                     filter_expr,
                     true,
-                    body,
-                    else_body,
+                    body.view_of(),
+                    else_body.view_of(),
                     next_depth,
+                    ctx,
+                    env_templates,
                     mut buf,
                 )?
-                return if !(st.auto_escape is .None) { .SafeStr(buf) } else { .Str(buf) }
+                let text = buf.finish()
+                return if !(st.auto_escape is .None) { .SafeStr(text) } else { .Str(text) }
             }
-            let local_val = scope_lookup(st, fn_name)
-            if local_val is .Macro(mid) {
-                return call_macro(mut st, mid, ea, caller_id)?
+            if fn_name == "namespace" {
+                return builtin_namespace(mut st, ea)?
             }
             if fn_name == "range" {
                 return builtin_range(ea)?
@@ -967,11 +1591,12 @@ priv fn eval_call(
             if fn_name == "dict" {
                 return builtin_dict(st, ea)?
             }
-            if fn_name == "namespace" {
-                return builtin_namespace(mut st, ea)?
-            }
             if fn_name == "debug" {
-                return builtin_debug(st, ea)
+                return builtin_debug(st, ctx, ea)
+            }
+            let local_val = scope_lookup(st, ctx, fn_name)
+            if local_val is .Macro(mid) {
+                return call_macro(mut st, mid, move ea, caller_id, ctx, env_templates)?
             }
             if !local_val.is_undefined() {
                 fail make_error(.InvalidOperation, "value of type ${local_val.kind().name()} is not callable")
@@ -984,20 +1609,20 @@ priv fn eval_call(
                     if !ea.pos.is_empty() || !ea.kwargs.is_empty() {
                         fail make_error(.TooManyArguments, "self.$method_name() takes no arguments")
                     }
-                    let buf: str = ""
-                    render_block_at(mut st, method_name, 0u64, mut buf)?
-                    return if !(st.auto_escape is .None) { .SafeStr(buf) } else { .Str(buf) }
+                    let buf = std.text.Builder.with_capacity(128u64)
+                    render_block_at(mut st, method_name, 0u64, ctx, env_templates, mut buf)?
+                    let text = buf.finish()
+                    return if !(st.auto_escape is .None) { .SafeStr(text) } else { .Str(text) }
                 }
                 if vname == "loop" {
                     return loop_call_method(mut st, method_name, ea)?
                 }
             }
-            let recv = eval_expr_node(mut st, target_expr)?
-            // Check for macro attribute on an imported module map / namespace first
+            let recv = eval_expr_node(mut st, target_expr, ctx, env_templates)?
             if recv is .Map(_) | .Namespace(_) {
                 let member = val_get_attr(recv, method_name, st.namespaces.view_of(), .Lenient)?
                 if member is .Macro(mid) {
-                    return call_macro(mut st, mid, ea, caller_id)?
+                    return call_macro(mut st, mid, move ea, caller_id, ctx, env_templates)?
                 }
             }
             if st.config.pycompat_methods {
@@ -1006,69 +1631,141 @@ priv fn eval_call(
             fail make_error(.UnknownMethod, "object of type ${recv.kind().name()} has no method '$method_name'")
         },
         _ => {
-            let target_val = eval_expr_node(mut st, callee_expr)?
+            let target_val = eval_expr_node(mut st, callee_expr, ctx, env_templates)?
             match target_val {
-                .Macro(mid) => call_macro(mut st, mid, ea, caller_id)?,
+                .Macro(mid) => call_macro(mut st, mid, move ea, caller_id, ctx, env_templates)?,
                 _ => fail make_error(.InvalidOperation, "value of type ${target_val.kind().name()} is not callable"),
             }
         },
     }
 }
 
-priv fn eval_expr_node(mut st: EvalState, expr: Expr) -> Value needs { TemplateLoader } fails { Error } {
-    let sp = expr.span
+@inline
+priv fn eval_expr_node(
+    mut st: EvalState,
+    expr: Expr,
+    ctx: Value,
+    env_templates: std.SecureMap<str, TemplateAst>,
+) -> Value needs { TemplateLoader } fails { Error } {
     try {
-        eval_expr_inner(mut st, expr)?
+        eval_expr_inner(mut st, expr, ctx, env_templates)?
     } catch {
-        e => fail e.with_location(st.filename, sp)
+        e => fail attach_err_location(move e, st.filename, expr.span)
     }
 }
 
-priv fn eval_expr_inner(mut st: EvalState, expr: Expr) -> Value needs { TemplateLoader } fails { Error } {
+priv fn eval_compare_op(
+    op: CompareOp,
+    lhs: Value,
+    rhs: Value,
+    namespaces: [NamespaceObj],
+    undef: UndefinedBehavior,
+) -> bool fails { Error } {
+    match op {
+        .Eq => val_eq(lhs, rhs),
+        .Ne => !val_eq(lhs, rhs),
+        .Lt => val_cmp(lhs, rhs) is .Less,
+        .Lte => val_cmp(lhs, rhs) is .Less | .Equal,
+        .Gt => val_cmp(lhs, rhs) is .Greater,
+        .Gte => val_cmp(lhs, rhs) is .Greater | .Equal,
+        .In => op_contains(lhs, rhs, namespaces, undef)?,
+        .NotIn => !op_contains(lhs, rhs, namespaces, undef)?,
+    }
+}
+
+priv fn apply_replace_fast(v: Value, from_s: str, to_s: str) -> Option<Value> from {} {
+    match v {
+        .Str(s) => .Some(.Str(replace_limited(s, from_s, to_s, std.u64.MAX))),
+        _ => .None,
+    }
+}
+
+priv fn apply_case_fast(v: Value, to_upper: bool) -> Option<Value> from {} {
+    match v {
+        .Str(s) => .Some(.Str(if to_upper { str_upper_fast(s) } else { str_lower_fast(s) })),
+        .SafeStr(s) => .Some(.SafeStr(if to_upper { str_upper_fast(s) } else { str_lower_fast(s) })),
+        _ => .None,
+    }
+}
+
+priv fn eval_expr_inner(
+    mut st: EvalState,
+    expr: Expr,
+    ctx: Value,
+    env_templates: std.SecureMap<str, TemplateAst>,
+) -> Value needs { TemplateLoader } fails { Error } {
     let undef = st.config.undefined_behavior
     match expr.kind {
         .Const(v) => v.clone(),
         .Var(name) => {
             if name == "loop" {
-                if !st.loops.is_empty() {
+                if st.loops.len() > st.loop_base {
                     let mb = Value.map()
-                    mb.set("index", loop_get_attr(st, "index"))
-                    mb.set("index0", loop_get_attr(st, "index0"))
-                    mb.set("length", loop_get_attr(st, "length"))
-                    mb.set("revindex", loop_get_attr(st, "revindex"))
-                    mb.set("revindex0", loop_get_attr(st, "revindex0"))
-                    mb.set("first", loop_get_attr(st, "first"))
-                    mb.set("last", loop_get_attr(st, "last"))
-                    mb.set("depth", loop_get_attr(st, "depth"))
-                    mb.set("depth0", loop_get_attr(st, "depth0"))
+                    mb.set("index", loop_get_attr(st, ctx, "index"))
+                    mb.set("index0", loop_get_attr(st, ctx, "index0"))
+                    mb.set("length", loop_get_attr(st, ctx, "length"))
+                    mb.set("revindex", loop_get_attr(st, ctx, "revindex"))
+                    mb.set("revindex0", loop_get_attr(st, ctx, "revindex0"))
+                    mb.set("first", loop_get_attr(st, ctx, "first"))
+                    mb.set("last", loop_get_attr(st, ctx, "last"))
+                    mb.set("depth", loop_get_attr(st, ctx, "depth"))
+                    mb.set("depth0", loop_get_attr(st, ctx, "depth0"))
                     mb.finish()
                 } else {
                     .Undefined
                 }
             } else {
-                scope_lookup(st, name)
+                scope_lookup(st, ctx, name)
             }
         },
-        .Unary { op, expr: inner } => {
-            let v = eval_expr_node(mut st, inner)?
-            match op {
-                .Not => .Bool(!val_is_true_checked(v, undef)?),
-                .Neg => op_neg(v)?,
+        .GetAttr { expr: target_expr, name } => {
+            if target_expr.kind is .Var(vname) {
+                if vname == "loop" {
+                    return loop_get_attr(st, ctx, name)
+                }
+                match scope_lookup_view(st, ctx, vname) {
+                    .Some(obj) => return val_get_attr(obj, name, st.namespaces.view_of(), undef)?,
+                    .None => return val_get_attr(.Undefined, name, st.namespaces.view_of(), undef)?,
+                }
             }
+            let v = eval_expr_node(mut st, target_expr, ctx, env_templates)?
+            val_get_attr(v, name, st.namespaces.view_of(), undef)?
         },
         .Binary { op, left, right } => {
             match op {
                 .Or => {
-                    let lv = eval_expr_node(mut st, left)?
-                    if val_is_true_checked(lv, undef)? { lv } else { eval_expr_node(mut st, right)? }
+                    let lv = eval_expr_node(mut st, left, ctx, env_templates)?
+                    if val_is_true_checked(lv, undef)? { lv } else { eval_expr_node(mut st, right, ctx, env_templates)? }
                 },
                 .And => {
-                    let lv = eval_expr_node(mut st, left)?
-                    if !val_is_true_checked(lv, undef)? { lv } else { eval_expr_node(mut st, right)? }
+                    if resolve_fast_view(st, ctx, left) is .Some(lv) {
+                        if !val_is_true_checked(lv, undef)? {
+                            return lv.to_owned()
+                        }
+                        return eval_expr_node(mut st, right, ctx, env_templates)?
+                    }
+                    let lv = eval_expr_node(mut st, left, ctx, env_templates)?
+                    if !val_is_true_checked(lv, undef)? { lv } else { eval_expr_node(mut st, right, ctx, env_templates)? }
                 },
                 _ => {
-                    let lv = eval_expr_node(mut st, left)?
-                    let rv = eval_expr_node(mut st, right)?
+                    // Fast path: both operands borrow directly without cloning (e.g. `ns.total + item.price_cents`, `item.price_cents // 100`).
+                    if resolve_fast_view(st, ctx, left) is .Some(lv) {
+                        if resolve_fast_view(st, ctx, right) is .Some(rv) {
+                            return match op {
+                                .Add => op_add(lv, rv, st.auto_escape, undef)?,
+                                .Sub => op_sub(lv, rv)?,
+                                .Mul => op_mul(lv, rv)?,
+                                .Div => op_div(lv, rv)?,
+                                .FloorDiv => op_floor_div(lv, rv)?,
+                                .Rem => op_rem(lv, rv)?,
+                                .Pow => op_pow(lv, rv)?,
+                                .Concat => op_concat(lv, rv, st.auto_escape, undef)?,
+                                .Or | .And => .Undefined,
+                            }
+                        }
+                    }
+                    let lv = eval_expr_node(mut st, left, ctx, env_templates)?
+                    let rv = eval_expr_node(mut st, right, ctx, env_templates)?
                     match op {
                         .Add => op_add(lv, rv, st.auto_escape, undef)?,
                         .Sub => op_sub(lv, rv)?,
@@ -1084,19 +1781,22 @@ priv fn eval_expr_inner(mut st: EvalState, expr: Expr) -> Value needs { Template
             }
         },
         .Compare { left, ops } => {
-            let cur = eval_expr_node(mut st, left)?
-            for part in ops {
-                let rhs = eval_expr_node(mut st, part.rhs)?
-                let ok: bool = match part.op {
-                    .Eq => val_eq(cur, rhs),
-                    .Ne => !val_eq(cur, rhs),
-                    .Lt => val_cmp(cur, rhs) is .Less,
-                    .Lte => val_cmp(cur, rhs) is .Less | .Equal,
-                    .Gt => val_cmp(cur, rhs) is .Greater,
-                    .Gte => val_cmp(cur, rhs) is .Greater | .Equal,
-                    .In => op_contains(cur, rhs, st.namespaces.view_of(), undef)?,
-                    .NotIn => !op_contains(cur, rhs, st.namespaces.view_of(), undef)?,
+            if ops.len() == 1u64 {
+                let cmp_op = ops[0].op
+                // Zero-copy comparison fast path (e.g. `item.category == cat`, `item.stock <= 8`).
+                if resolve_fast_view(st, ctx, left) is .Some(lv) {
+                    if resolve_fast_view(st, ctx, ops[0].rhs) is .Some(rv) {
+                        return .Bool(eval_compare_op(cmp_op, lv, rv, st.namespaces.view_of(), undef)?)
+                    }
                 }
+                let lv = eval_expr_node(mut st, left, ctx, env_templates)?
+                let rv = eval_expr_node(mut st, ops[0].rhs, ctx, env_templates)?
+                return .Bool(eval_compare_op(cmp_op, lv, rv, st.namespaces.view_of(), undef)?)
+            }
+            let cur = eval_expr_node(mut st, left, ctx, env_templates)?
+            for part in ops {
+                let rhs = eval_expr_node(mut st, part.rhs, ctx, env_templates)?
+                let ok = eval_compare_op(part.op, cur, rhs, st.namespaces.view_of(), undef)?
                 if !ok {
                     return .Bool(false)
                 }
@@ -1104,28 +1804,86 @@ priv fn eval_expr_inner(mut st: EvalState, expr: Expr) -> Value needs { Template
             }
             .Bool(true)
         },
+        .Filter { name, expr: inner_opt, args } => {
+            // Fast path for zero-arg `length`/`count` without cloning sequences or strings.
+            if (name == "length" || name == "count") && args.is_empty() {
+                if inner_opt is .Some(inner) {
+                    if resolve_fast_view(st, ctx, inner) is .Some(v) {
+                        match v {
+                            .Namespace(id) => {
+                                let n: u64 = if id < st.namespaces.len() { st.namespaces[id].entries.len() } else { 0u64 }
+                                return .Int(n.to_i64())
+                            },
+                            _ => match v.len() {
+                                .Some(n) => return .Int(n.to_i64()),
+                                .None => fail make_error(.InvalidOperation, "cannot calculate length of value of type ${v.kind().name()}"),
+                            },
+                        }
+                    }
+                }
+            }
+            // Fast path for `expr|replace('a', 'b')` with 2 literal string args (zero `EvalArgs` allocation).
+            if name == "replace" && args.len() == 2u64 {
+                if args[0] is .Pos(a0) && args[1] is .Pos(a1) {
+                    if a0.kind is .Const(.Str(from_s)) && a1.kind is .Const(.Str(to_s)) {
+                        if inner_opt is .Some(inner) {
+                            if resolve_fast_view(st, ctx, inner) is .Some(v) {
+                                if apply_replace_fast(v, from_s, to_s) is .Some(res) {
+                                    return res
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Fast path for zero-arg `upper`/`lower` on borrowed plain strings.
+            if args.is_empty() && (name == "upper" || name == "lower") {
+                if inner_opt is .Some(inner) {
+                    if resolve_fast_view(st, ctx, inner) is .Some(v) {
+                        if apply_case_fast(v, name == "upper") is .Some(res) {
+                            return res
+                        }
+                    }
+                }
+            }
+            let target_val: Value = match inner_opt {
+                .Some(inner) => eval_expr_node(mut st, inner, ctx, env_templates)?,
+                .None => .Undefined,
+            }
+            let ea = eval_call_args(mut st, args.view_of(), ctx, env_templates)?
+            eval_builtin_filter(mut st, name, target_val, ea.pos.view_of(), ea.kwargs.view_of())?
+        },
+        .Unary { op, expr: inner } => {
+            if op is .Not {
+                if resolve_fast_view(st, ctx, inner) is .Some(v) {
+                    return .Bool(!val_is_true_checked(v, undef)?)
+                }
+            }
+            let v = eval_expr_node(mut st, inner, ctx, env_templates)?
+            match op {
+                .Not => .Bool(!val_is_true_checked(v, undef)?),
+                .Neg => op_neg(v)?,
+            }
+        },
         .IfExpr { cond, true_expr, false_expr } => {
-            let cv = eval_expr_node(mut st, cond)?
-            if val_is_true_checked(cv, undef)? {
-                eval_expr_node(mut st, true_expr)?
+            let cond_true: bool = if resolve_fast_view(st, ctx, cond) is .Some(cv) {
+                val_is_true_checked(cv, undef)?
+            } else {
+                let cv = eval_expr_node(mut st, cond, ctx, env_templates)?
+                val_is_true_checked(cv, undef)?
+            }
+            if cond_true {
+                eval_expr_node(mut st, true_expr, ctx, env_templates)?
             } else {
                 match false_expr {
-                    .Some(fe) => eval_expr_node(mut st, fe)?,
+                    .Some(fe) => eval_expr_node(mut st, fe, ctx, env_templates)?,
                     .None => .SilentUndefined,
                 }
             }
         },
-        .Filter { name, expr: inner_opt, args } => {
-            let target_val: Value = match inner_opt {
-                .Some(inner) => eval_expr_node(mut st, inner)?,
-                .None => .Undefined,
-            }
-            let ea = eval_call_args(mut st, args.view_of())?
-            eval_builtin_filter(mut st, name, target_val, ea.pos.view_of(), ea.kwargs.view_of())?
-        },
         .Test { name, expr: inner, args } => {
-            let val = eval_expr_node(mut st, inner)?
-            let ea = eval_call_args(mut st, args.view_of())?
+            let val = eval_expr_node(mut st, inner, ctx, env_templates)?
+            let ea = eval_call_args(mut st, args.view_of(), ctx, env_templates)?
             let res = eval_builtin_test(
                 name,
                 val,
@@ -1136,37 +1894,30 @@ priv fn eval_expr_inner(mut st: EvalState, expr: Expr) -> Value needs { Template
             )?
             .Bool(res)
         },
-        .GetAttr { expr: target_expr, name } => {
-            if target_expr.kind is .Var(vname) && vname == "loop" {
-                return loop_get_attr(st, name)
-            }
-            let v = eval_expr_node(mut st, target_expr)?
-            val_get_attr(v, name, st.namespaces.view_of(), undef)?
-        },
         .GetItem { expr: target_expr, index } => {
-            let v = eval_expr_node(mut st, target_expr)?
-            let idx = eval_expr_node(mut st, index)?
+            let v = eval_expr_node(mut st, target_expr, ctx, env_templates)?
+            let idx = eval_expr_node(mut st, index, ctx, env_templates)?
             val_get_item(v, idx, st.namespaces.view_of(), undef)?
         },
         .Slice { expr: target_expr, start, stop, step } => {
-            let v = eval_expr_node(mut st, target_expr)?
-            let s_val: Value = match start { .Some(e) => eval_expr_node(mut st, e)?, .None => .None }
-            let e_val: Value = match stop { .Some(e) => eval_expr_node(mut st, e)?, .None => .None }
-            let st_val: Value = match step { .Some(e) => eval_expr_node(mut st, e)?, .None => .None }
+            let v = eval_expr_node(mut st, target_expr, ctx, env_templates)?
+            let s_val: Value = match start { .Some(e) => eval_expr_node(mut st, e, ctx, env_templates)?, .None => .None }
+            let e_val: Value = match stop { .Some(e) => eval_expr_node(mut st, e, ctx, env_templates)?, .None => .None }
+            let st_val: Value = match step { .Some(e) => eval_expr_node(mut st, e, ctx, env_templates)?, .None => .None }
             op_slice(v, s_val, e_val, st_val, undef)?
         },
-        .Call { expr: callee, args } => eval_call(mut st, callee, args.view_of(), .None)?,
+        .Call { expr: callee, args } => eval_call(mut st, callee, args.view_of(), .None, ctx, env_templates)?,
         .List(items) => {
             let out: Vec<Value> = Vec.with_capacity(items.len())
             for item in items {
-                out.push(eval_expr_node(mut st, item)?)
+                out.push(eval_expr_node(mut st, item, ctx, env_templates)?)
             }
             .Seq(move out)
         },
         .Map(entries) => {
             let out: Vec<MapEntry> = Vec.with_capacity(entries.len())
             for entry in entries {
-                let kv = eval_expr_node(mut st, entry.key)?
+                let kv = eval_expr_node(mut st, entry.key, ctx, env_templates)?
                 let k: str = match kv {
                     .Str(s) | .SafeStr(s) => s.clone(),
                     .Int(n) => Value.Int(n).to_display_str(),
@@ -1175,8 +1926,8 @@ priv fn eval_expr_inner(mut st: EvalState, expr: Expr) -> Value needs { Template
                     .None => "None",
                     _ => fail make_error(.NonKey, "cannot use ${kv.kind().name()} as map key"),
                 }
-                let v = eval_expr_node(mut st, entry.value)?
-                let replaced: bool = for i in 0..out.len() {
+                let v = eval_expr_node(mut st, entry.value, ctx, env_templates)?
+                let replaced: bool = for i in 0u64..out.len() {
                     if out[i].key == k {
                         out[i].value = v.clone()
                         break true
@@ -1193,9 +1944,345 @@ priv fn eval_expr_inner(mut st: EvalState, expr: Expr) -> Value needs { Template
     }
 }
 
+/// Emit `expr` directly into `mut out: std.text.Builder`, avoiding intermediate `Value`/`str` clones
+/// on hot paths (plain vars, `item.field`, `loop.*`, `|escape`, `|upper`, `|lower`, `|length`, macros).
+priv fn eval_emit_expr(
+    mut st: EvalState,
+    expr: Expr,
+    ctx: Value,
+    env_templates: std.SecureMap<str, TemplateAst>,
+    mut out: std.text.Builder,
+) needs { TemplateLoader } fails { Error } {
+    let ae = st.auto_escape
+    let undef = st.config.undefined_behavior
+    match expr.kind {
+        .Const(v) => {
+            write_escaped_builder(mut out, ae, v, undef)?
+            return
+        },
+        .Var(name) => {
+            if name != "loop" {
+                match scope_lookup_view(st, ctx, name) {
+                    .Some(v) => write_escaped_builder(mut out, ae, v, undef)?,
+                    .None => write_escaped_builder(mut out, ae, .Undefined, undef)?,
+                }
+                return
+            }
+        },
+        .GetAttr { expr: target_expr, name } => {
+            if target_expr.kind is .Var(vname) {
+                if vname == "loop" {
+                    loop_emit_attr_builder(st, ctx, name, ae, undef, mut out)?
+                    return
+                }
+                match scope_lookup_view(st, ctx, vname) {
+                    .Some(obj) => {
+                        match obj {
+                            .Map(entries) => {
+                                let found: bool = for j in 0u64..entries.len() {
+                                    if entries[j].key == name {
+                                        write_escaped_builder(mut out, ae, entries[j].value, undef)?
+                                        break true
+                                    }
+                                } else {
+                                    false
+                                }
+                                if !found {
+                                    write_escaped_builder(mut out, ae, .Undefined, undef)?
+                                }
+                                return
+                            },
+                            .Namespace(ns_id) => {
+                                if ns_id < st.namespaces.len() {
+                                    let found: bool = for j in 0u64..st.namespaces[ns_id].entries.len() {
+                                        if st.namespaces[ns_id].entries[j].key == name {
+                                            write_escaped_builder(mut out, ae, st.namespaces[ns_id].entries[j].value, undef)?
+                                            break true
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                    if !found {
+                                        write_escaped_builder(mut out, ae, .Undefined, undef)?
+                                    }
+                                } else {
+                                    write_escaped_builder(mut out, ae, .Undefined, undef)?
+                                }
+                                return
+                            },
+                            _ => {
+                                let v = val_get_attr(obj, name, st.namespaces.view_of(), undef)?
+                                write_escaped_builder(mut out, ae, v, undef)?
+                                return
+                            },
+                        }
+                    },
+                    .None => {
+                        let v = val_get_attr(.Undefined, name, st.namespaces.view_of(), undef)?
+                        write_escaped_builder(mut out, ae, v, undef)?
+                        return
+                    },
+                }
+            }
+        },
+        .Filter { name, expr: .Some(inner), args } => {
+            if args.is_empty() && (ae is .Html | .None) {
+                if name == "escape" || name == "e" {
+                    if resolve_fast_view(st, ctx, inner) is .Some(v) {
+                        write_escaped_builder(mut out, AutoEscape.Html, v, undef)?
+                        return
+                    }
+                } else if name == "upper" || name == "lower" {
+                    let is_up: bool = name == "upper"
+                    if resolve_fast_view(st, ctx, inner) is .Some(v) {
+                        match v {
+                            .Str(s) => {
+                                let esc: bool = ae is .Html
+                                if is_up {
+                                    push_str_upper_builder(mut out, s, esc)
+                                } else {
+                                    push_str_lower_builder(mut out, s, esc)
+                                }
+                                return
+                            },
+                            .SafeStr(s) => {
+                                if is_up {
+                                    push_str_upper_builder(mut out, s, false)
+                                } else {
+                                    push_str_lower_builder(mut out, s, false)
+                                }
+                                return
+                            },
+                            _ => {},
+                        }
+                    } else {
+                        let v = eval_expr_node(mut st, inner, ctx, env_templates)?
+                        match v {
+                            .Str(s) => {
+                                let esc: bool = ae is .Html
+                                if is_up {
+                                    push_str_upper_builder(mut out, s, esc)
+                                } else {
+                                    push_str_lower_builder(mut out, s, esc)
+                                }
+                                return
+                            },
+                            .SafeStr(s) => {
+                                if is_up {
+                                    push_str_upper_builder(mut out, s, false)
+                                } else {
+                                    push_str_lower_builder(mut out, s, false)
+                                }
+                                return
+                            },
+                            _ => {
+                                let res = eval_builtin_filter(mut st, name, v, [], [])?
+                                write_escaped_builder(mut out, ae, res, undef)?
+                                return
+                            },
+                        }
+                    }
+                } else if name == "length" || name == "count" {
+                    if resolve_fast_view(st, ctx, inner) is .Some(v) {
+                        match v {
+                            .Namespace(id) => {
+                                let n: u64 = if id < st.namespaces.len() { st.namespaces[id].entries.len() } else { 0u64 }
+                                out.push_u64(n)
+                                return
+                            },
+                            _ => match v.len() {
+                                .Some(n) => {
+                                    out.push_u64(n)
+                                    return
+                                },
+                                .None => fail make_error(.InvalidOperation, "cannot calculate length of value of type ${v.kind().name()}"),
+                            },
+                        }
+                    }
+                }
+            }
+        },
+        .Call { expr: callee, args } => {
+            if callee.kind is .Var(fn_name) && fn_name != "super" && fn_name != "loop" {
+                let mid_opt: Option<u64> = match scope_lookup_view(st, ctx, fn_name) {
+                    .Some(.Macro(mid)) => .Some(mid),
+                    _ => .None,
+                }
+                if mid_opt is .Some(mid) {
+                    if mid < st.macros.len() && (!(st.macros[mid].auto_escape is .None) || ae is .None) {
+                        call_macro_raw_into(mut st, mid, args.view_of(), .None, ctx, env_templates, mut out)?
+                        return
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    let v = eval_expr_node(mut st, expr, ctx, env_templates)?
+    write_escaped_builder(mut out, ae, v, undef)?
+}
+
 // ============================================================================
 // Statement & Template Evaluation
 // ============================================================================
+
+priv fn run_for_iterations(
+    mut st: EvalState,
+    target: AssignTarget,
+    total: u64,
+    is_root_seq: bool,
+    root_idx: u64,
+    loop_idx: u64,
+    body: [Stmt],
+    ctx: Value,
+    env_templates: std.SecureMap<str, TemplateAst>,
+    mut out: std.text.Builder,
+) needs { TemplateLoader } fails { Error } {
+    if target is .Var(tname) {
+        let frame = scope_alloc_frame(mut st, 4u64)
+        let init_sv: ScopeVal = if is_root_seq {
+            .RootSeqElem { root_idx, elem_idx: 0u64 }
+        } else {
+            .LoopOwnedElem { loop_idx, elem_idx: 0u64 }
+        }
+        frame.push(ScopeEntry { key: tname.clone(), val: move init_sv })
+        st.scopes.push(move frame)
+        let scope_idx: u64 = st.scopes.len() - 1u64
+        defer { scope_pop(mut st) }
+
+        for i in 0u64..total {
+            st.loop_iters += 1u64
+            if st.loop_iters > st.config.max_loop_iterations {
+                fail make_error(.InvalidOperation, "maximum loop iteration limit exceeded")
+            }
+            st.loops[loop_idx].index0 = i
+            if st.scopes[scope_idx].len() > 1u64 {
+                st.scopes[scope_idx].truncate(1u64)
+            }
+            st.scopes[scope_idx][0].val = if is_root_seq {
+                .RootSeqElem { root_idx, elem_idx: i }
+            } else {
+                .LoopOwnedElem { loop_idx, elem_idx: i }
+            }
+            let flow = eval_stmts(mut st, body, ctx, env_templates, mut out)?
+            match flow {
+                .Normal | .Continue => {},
+                .Break => break,
+            }
+        }
+        return
+    }
+
+    let frame = scope_alloc_frame(mut st, 4u64)
+    st.scopes.push(move frame)
+    let scope_idx: u64 = st.scopes.len() - 1u64
+    defer { scope_pop(mut st) }
+
+    for i in 0u64..total {
+        st.loop_iters += 1u64
+        if st.loop_iters > st.config.max_loop_iterations {
+            fail make_error(.InvalidOperation, "maximum loop iteration limit exceeded")
+        }
+        st.loops[loop_idx].index0 = i
+        st.scopes[scope_idx].clear()
+        let cur_item = loop_item_clone_at(st, ctx, loop_idx, i)
+        assign_target(mut st, target, move cur_item, ctx)?
+        let flow = eval_stmts(mut st, body, ctx, env_templates, mut out)?
+        match flow {
+            .Normal | .Continue => {},
+            .Break => break,
+        }
+    }
+}
+
+priv fn make_loop_frame(
+    total: u64,
+    depth0: u64,
+    move source: LoopItems,
+    recursive: bool,
+    target: AssignTarget,
+    filter_expr: Option<Expr>,
+    body: [Stmt],
+    else_body: [Stmt],
+) -> LoopFrame {
+    if recursive {
+        let body_vec: Vec<Stmt> = Vec.with_capacity(body.len())
+        for s in body { body_vec.push(s.clone()) }
+        let else_vec: Vec<Stmt> = Vec.with_capacity(else_body.len())
+        for s in else_body { else_vec.push(s.clone()) }
+        LoopFrame {
+            index0: 0u64,
+            length: total,
+            depth0,
+            source: move source,
+            last_changed: .None,
+            is_recursive: true,
+            target: target.clone(),
+            filter_expr: filter_expr.clone(),
+            body: move body_vec,
+            else_body: move else_vec,
+        }
+    } else {
+        LoopFrame {
+            index0: 0u64,
+            length: total,
+            depth0,
+            source: move source,
+            last_changed: .None,
+            is_recursive: false,
+            target: .Var(""),
+            filter_expr: .None,
+            body: [],
+            else_body: [],
+        }
+    }
+}
+
+priv fn pop_loop_frame(mut st: EvalState) {
+    let _ = st.loops.pop() catch {
+        NotFound {} => LoopFrame {
+            index0: 0u64,
+            length: 0u64,
+            depth0: 0u64,
+            source: .Owned([]),
+            last_changed: .None,
+            is_recursive: false,
+            target: .Var(""),
+            filter_expr: .None,
+            body: [],
+            else_body: [],
+        }
+    }
+}
+
+priv fn eval_for_root_seq(
+    mut st: EvalState,
+    target: AssignTarget,
+    root_idx: u64,
+    recursive: bool,
+    body: [Stmt],
+    else_body: [Stmt],
+    depth0: u64,
+    ctx: Value,
+    env_templates: std.SecureMap<str, TemplateAst>,
+    mut out: std.text.Builder,
+) needs { TemplateLoader } fails { Error } {
+    eval_enter_depth(mut st)?
+    defer { st.depth -= 1u64 }
+
+    let total: u64 = root_seq_len(ctx, root_idx)
+    if total == 0u64 {
+        let _ = eval_stmts(mut st, else_body, ctx, env_templates, mut out)?
+        return
+    }
+
+    let lf = make_loop_frame(total, depth0, .RootSeq { root_idx }, recursive, target, .None, body, else_body)
+    st.loops.push(move lf)
+    defer { pop_loop_frame(mut st) }
+
+    let loop_idx: u64 = st.loops.len() - 1u64
+    run_for_iterations(mut st, target, total, true, root_idx, loop_idx, body, ctx, env_templates, mut out)?
+}
 
 priv fn eval_for_loop(
     mut st: EvalState,
@@ -1203,10 +2290,12 @@ priv fn eval_for_loop(
     iter_val: Value,
     filter_expr: Option<Expr>,
     recursive: bool,
-    body: Vec<Stmt>,
-    else_body: Vec<Stmt>,
+    body: [Stmt],
+    else_body: [Stmt],
     depth0: u64,
-    mut out: str,
+    ctx: Value,
+    env_templates: std.SecureMap<str, TemplateAst>,
+    mut out: std.text.Builder,
 ) needs { TemplateLoader } fails { Error } {
     eval_enter_depth(mut st)?
     defer { st.depth -= 1u64 }
@@ -1217,8 +2306,8 @@ priv fn eval_for_loop(
         for item in raw_items {
             scope_push(mut st)
             defer { scope_pop(mut st) }
-            assign_target(mut st, target, item.clone())?
-            let keep_val = eval_expr_node(mut st, fexpr)?
+            assign_target(mut st, target, item.clone(), ctx)?
+            let keep_val = eval_expr_node(mut st, fexpr, ctx, env_templates)?
             if val_is_true_checked(keep_val, st.config.undefined_behavior)? {
                 filtered.push(item.clone())
             }
@@ -1229,100 +2318,57 @@ priv fn eval_for_loop(
     }
 
     if items.is_empty() {
-        let _ = eval_stmts(mut st, else_body.view_of(), mut out)?
+        let _ = eval_stmts(mut st, else_body, ctx, env_templates, mut out)?
         return
     }
 
     let total: u64 = items.len()
-    st.loops.push(LoopFrame {
-        index0: 0u64,
-        length: total,
-        depth0,
-        items: items.clone(),
-        last_changed: .None,
-        is_recursive: recursive,
-        target: target.clone(),
-        filter_expr: filter_expr.clone(),
-        body: body.clone(),
-        else_body: else_body.clone(),
-    })
-    defer {
-        let _ = st.loops.pop() catch {
-            NotFound {} => LoopFrame {
-                index0: 0u64,
-                length: 0u64,
-                depth0: 0u64,
-                items: [],
-                last_changed: .None,
-                is_recursive: false,
-                target: .Var(""),
-                filter_expr: .None,
-                body: [],
-                else_body: [],
-            }
-        }
-    }
+    let lf = make_loop_frame(total, depth0, .Owned(move items), recursive, target, filter_expr, body, else_body)
+    st.loops.push(move lf)
+    defer { pop_loop_frame(mut st) }
 
     let loop_idx: u64 = st.loops.len() - 1u64
-    for i in 0u64..total {
-        st.loop_iters += 1u64
-        if st.loop_iters > st.config.max_loop_iterations {
-            fail make_error(.InvalidOperation, "maximum loop iteration limit exceeded")
-        }
-        st.loops[loop_idx].index0 = i
-        scope_push(mut st)
-        assign_target(mut st, target, items[i].clone())?
-        let flow = try {
-            eval_stmts(mut st, body.view_of(), mut out)?
-        } catch {
-            e => {
-                scope_pop(mut st)
-                fail e
-            }
-        }
-        scope_pop(mut st)
-        match flow {
-            .Normal => {},
-            .Continue => {},
-            .Break => break,
-        }
-    }
+    run_for_iterations(mut st, target, total, false, 0u64, loop_idx, body, ctx, env_templates, mut out)?
 }
 
 priv fn eval_import_module(
     mut st: EvalState,
     tmpl_name: str,
+    ctx: Value,
+    env_templates: std.SecureMap<str, TemplateAst>,
 ) -> Vec<MapEntry> needs { TemplateLoader } fails { Error } {
     eval_enter_depth(mut st)?
     defer { st.depth -= 1u64 }
 
-    let ast = load_template_ast(st, tmpl_name)?
-    let saved_scopes = std.mem.take(mut st.scopes)
-    let saved_loops = std.mem.take(mut st.loops)
+    let ast = load_template_ast(st, env_templates, tmpl_name)?
+    let prev_scope_base: u64 = st.scope_base
+    let prev_loop_base: u64 = st.loop_base
+    let prev_macro: Option<u64> = st.active_macro
     let prev_ae = st.auto_escape
-    let prev_file = st.filename.clone()
+    let prev_file = std.mem.replace(mut st.filename, tmpl_name.clone())
 
-    // Imported templates see root context (frame 0) plus a fresh export frame (frame 1).
-    let root_frame: Vec<MapEntry> = if !saved_scopes.is_empty() { saved_scopes[0].clone() } else { [] }
-    st.scopes.push(move root_frame)
-    st.scopes.push([])
+    st.scope_base = st.scopes.len()
+    st.loop_base = st.loops.len()
+    st.active_macro = .None
     st.auto_escape = resolve_auto_escape(st.config, tmpl_name)
-    st.filename = tmpl_name.clone()
+    scope_push(mut st)
 
     defer {
-        st.scopes = move saved_scopes
-        st.loops = move saved_loops
+        scope_pop(mut st)
+        st.scope_base = prev_scope_base
+        st.loop_base = prev_loop_base
+        st.active_macro = prev_macro
         st.auto_escape = prev_ae
         st.filename = prev_file
     }
 
-    let discard_out: str = ""
-    let _ = eval_stmts(mut st, ast.body.view_of(), mut discard_out)?
+    let discard_out = std.text.Builder.new()
+    let _ = eval_stmts(mut st, ast.body.view_of(), ctx, env_templates, mut discard_out)?
     let exported: Vec<MapEntry> = []
-    if st.scopes.len() >= 2u64 {
-        for e in st.scopes[1] {
+    if st.scopes.len() > st.scope_base {
+        for e in st.scopes[st.scope_base] {
             if !e.key.starts_with("_") {
-                exported.push(e.clone())
+                exported.push(MapEntry { key: e.key.clone(), value: scope_val_clone(st, ctx, e.val) })
             }
         }
     }
@@ -1350,14 +2396,19 @@ priv fn parse_autoescape_mode(val: Value, filename: str) -> AutoEscape fails { E
 priv fn eval_stmts(
     mut st: EvalState,
     stmts: [Stmt],
-    mut out: str,
+    ctx: Value,
+    env_templates: std.SecureMap<str, TemplateAst>,
+    mut out: std.text.Builder,
 ) -> Flow needs { TemplateLoader } fails { Error } {
     for stmt in stmts {
-        let sp = stmt.span
+        if stmt.kind is .EmitRaw(raw) {
+            out.push_str(raw)
+            continue
+        }
         let flow = try {
-            eval_stmt_inner(mut st, stmt, mut out)?
+            eval_stmt_inner(mut st, stmt, ctx, env_templates, mut out)?
         } catch {
-            e => fail e.with_location(st.filename, sp)
+            e => fail attach_err_location(move e, st.filename, stmt.span)
         }
         if !(flow is .Normal) {
             return flow
@@ -1366,97 +2417,190 @@ priv fn eval_stmts(
     .Normal
 }
 
+priv fn eval_cond_fast(
+    mut st: EvalState,
+    cond: Expr,
+    ctx: Value,
+    env_templates: std.SecureMap<str, TemplateAst>,
+    undef: UndefinedBehavior,
+) -> bool needs { TemplateLoader } fails { Error } {
+    match cond.kind {
+        .GetAttr { expr: target_expr, name } => {
+            if target_expr.kind is .Var(vname) && vname == "loop" {
+                if st.loops.len() > st.loop_base {
+                    let top = st.loops.len() - 1u64
+                    let idx: u64 = st.loops[top].index0
+                    let len: u64 = st.loops[top].length
+                    if name == "first" {
+                        return idx == 0u64
+                    } else if name == "last" {
+                        return len == 0u64 || idx + 1u64 == len
+                    }
+                }
+            }
+        },
+        .Compare { left, ops } => {
+            if ops.len() == 1u64 {
+                if resolve_fast_view(st, ctx, left) is .Some(lv) {
+                    if resolve_fast_view(st, ctx, ops[0].rhs) is .Some(rv) {
+                        return eval_compare_op(ops[0].op, lv, rv, st.namespaces.view_of(), undef)?
+                    }
+                }
+            }
+        },
+        .Binary { op: .And, left, right } => {
+            if !eval_cond_fast(mut st, left, ctx, env_templates, undef)? {
+                return false
+            }
+            return eval_cond_fast(mut st, right, ctx, env_templates, undef)?
+        },
+        .Binary { op: .Or, left, right } => {
+            if eval_cond_fast(mut st, left, ctx, env_templates, undef)? {
+                return true
+            }
+            return eval_cond_fast(mut st, right, ctx, env_templates, undef)?
+        },
+        .Unary { op: .Not, expr: inner } => {
+            return !eval_cond_fast(mut st, inner, ctx, env_templates, undef)?
+        },
+        _ => {},
+    }
+    if resolve_fast_view(st, ctx, cond) is .Some(cv) {
+        return val_is_true_checked(cv, undef)?
+    }
+    let cv = eval_expr_node(mut st, cond, ctx, env_templates)?
+    val_is_true_checked(cv, undef)?
+}
+
 priv fn eval_stmt_inner(
     mut st: EvalState,
     stmt: Stmt,
-    mut out: str,
+    ctx: Value,
+    env_templates: std.SecureMap<str, TemplateAst>,
+    mut out: std.text.Builder,
 ) -> Flow needs { TemplateLoader } fails { Error } {
     let undef = st.config.undefined_behavior
     match stmt.kind {
         .EmitRaw(raw) => {
-            out.push(raw)
+            out.push_str(raw)
             .Normal
         },
         .EmitExpr(expr) => {
-            let v = eval_expr_node(mut st, expr)?
-            write_escaped(mut out, st.auto_escape, v, undef)?
+            eval_emit_expr(mut st, expr, ctx, env_templates, mut out)?
             .Normal
         },
         .If { cond, true_body, false_body } => {
-            let cv = eval_expr_node(mut st, cond)?
-            if val_is_true_checked(cv, undef)? {
-                eval_stmts(mut st, true_body.view_of(), mut out)?
+            if eval_cond_fast(mut st, cond, ctx, env_templates, undef)? {
+                eval_stmts(mut st, true_body.view_of(), ctx, env_templates, mut out)?
+            } else if !false_body.is_empty() {
+                eval_stmts(mut st, false_body.view_of(), ctx, env_templates, mut out)?
             } else {
-                eval_stmts(mut st, false_body.view_of(), mut out)?
+                .Normal
             }
         },
         .For { target, iter, filter_expr, recursive, body, else_body } => {
-            let iter_val = eval_expr_node(mut st, iter)?
+            // Zero-copy fast path when iterating directly over an unshadowed root context sequence.
+            if filter_expr is .None {
+                if iter.kind is .Var(vname) && vname != "loop" && !scope_is_shadowed(st, vname) {
+                    if root_seq_index(ctx, vname) is .Some(root_idx) {
+                        eval_for_root_seq(
+                            mut st,
+                            target,
+                            root_idx,
+                            recursive,
+                            body.view_of(),
+                            else_body.view_of(),
+                            0u64,
+                            ctx,
+                            env_templates,
+                            mut out,
+                        )?
+                        return .Normal
+                    }
+                }
+            }
+            let iter_val = eval_expr_node(mut st, iter, ctx, env_templates)?
             eval_for_loop(
                 mut st,
                 target,
                 iter_val,
                 filter_expr,
                 recursive,
-                body,
-                else_body,
+                body.view_of(),
+                else_body.view_of(),
                 0u64,
+                ctx,
+                env_templates,
                 mut out,
             )?
             .Normal
         },
         .Set { target, value } => {
-            let v = eval_expr_node(mut st, value)?
-            assign_target(mut st, target, move v)?
+            let v = eval_expr_node(mut st, value, ctx, env_templates)?
+            assign_target(mut st, target, move v, ctx)?
             .Normal
         },
         .SetBlock { target, filter, body } => {
-            let buf: str = ""
-            let _ = eval_stmts(mut st, body.view_of(), mut buf)?
-            let val: Value = if !(st.auto_escape is .None) { .SafeStr(buf) } else { .Str(buf) }
+            let buf = std.text.Builder.with_capacity(128u64)
+            let _ = eval_stmts(mut st, body.view_of(), ctx, env_templates, mut buf)?
+            let text = buf.finish()
+            let val: Value = if !(st.auto_escape is .None) { .SafeStr(text) } else { .Str(text) }
             let final_val: Value = match filter {
-                .Some(fexpr) => eval_filter_chain_on(mut st, fexpr, move val)?,
+                .Some(fexpr) => eval_filter_chain_on(mut st, fexpr, move val, ctx, env_templates)?,
                 .None => move val,
             }
-            assign_target(mut st, target, move final_val)?
+            assign_target(mut st, target, move final_val, ctx)?
             .Normal
         },
         .With { bindings, body } => {
-            // Evaluate all RHS expressions in the outer scope before binding inside the inner scope
             let vals: Vec<Value> = Vec.with_capacity(bindings.len())
             for b in bindings {
-                vals.push(eval_expr_node(mut st, b.value)?)
+                vals.push(eval_expr_node(mut st, b.value, ctx, env_templates)?)
             }
             scope_push(mut st)
             defer { scope_pop(mut st) }
-            for i in 0..bindings.len() {
-                assign_target(mut st, bindings[i].target, vals[i].clone())?
+            for i in 0u64..bindings.len() {
+                assign_target(mut st, bindings[i].target, vals[i].clone(), ctx)?
             }
-            eval_stmts(mut st, body.view_of(), mut out)?
+            eval_stmts(mut st, body.view_of(), ctx, env_templates, mut out)?
         },
         .FilterBlock { filter, body } => {
-            let buf: str = ""
-            let _ = eval_stmts(mut st, body.view_of(), mut buf)?
-            let val: Value = if !(st.auto_escape is .None) { .SafeStr(buf) } else { .Str(buf) }
-            let res = eval_filter_chain_on(mut st, filter, move val)?
-            write_escaped(mut out, st.auto_escape, res, undef)?
+            let buf = std.text.Builder.with_capacity(128u64)
+            let _ = eval_stmts(mut st, body.view_of(), ctx, env_templates, mut buf)?
+            let text = buf.finish()
+            let val: Value = if !(st.auto_escape is .None) { .SafeStr(text) } else { .Str(text) }
+            let res = eval_filter_chain_on(mut st, filter, move val, ctx, env_templates)?
+            write_escaped_builder(mut out, st.auto_escape, res, undef)?
             .Normal
         },
         .AutoEscape { mode, body } => {
-            let mv = eval_expr_node(mut st, mode)?
+            let mv = eval_expr_node(mut st, mode, ctx, env_templates)?
             let new_ae = parse_autoescape_mode(mv, st.filename)?
             let prev_ae = st.auto_escape
             st.auto_escape = new_ae
             defer { st.auto_escape = prev_ae }
-            eval_stmts(mut st, body.view_of(), mut out)?
+            eval_stmts(mut st, body.view_of(), ctx, env_templates, mut out)?
         },
         .Macro { name, params, defaults, body } => {
             let def_vals: Vec<Value> = Vec.with_capacity(defaults.len())
             for d in defaults {
-                def_vals.push(eval_expr_node(mut st, d)?)
+                def_vals.push(eval_expr_node(mut st, d, ctx, env_templates)?)
             }
-            let closure = scope_snapshot(st)
             let id: u64 = st.macros.len()
+            let closure = scope_snapshot_locals(st, ctx)
+            // Ensure self-recursion always sees this macro without cloning closure on each call.
+            let set_self: bool = for i in 0u64..closure.len() {
+                if closure[i].key == name {
+                    closure[i].value = .Macro(id)
+                    break true
+                }
+            } else {
+                false
+            }
+            if !set_self {
+                closure.push(MapEntry { key: name.clone(), value: .Macro(id) })
+            }
+            let may_reenter: bool = stmts_may_reenter(body.view_of())
             st.macros.push(MacroDef {
                 name: name.clone(),
                 params: params.clone(),
@@ -1465,6 +2609,7 @@ priv fn eval_stmt_inner(
                 closure: move closure,
                 auto_escape: st.auto_escape,
                 filename: st.filename.clone(),
+                may_reenter,
             })
             scope_set(mut st, name, .Macro(id))
             .Normal
@@ -1472,10 +2617,22 @@ priv fn eval_stmt_inner(
         .CallBlock { callee, call_args, caller_params, caller_defaults, body } => {
             let def_vals: Vec<Value> = Vec.with_capacity(caller_defaults.len())
             for d in caller_defaults {
-                def_vals.push(eval_expr_node(mut st, d)?)
+                def_vals.push(eval_expr_node(mut st, d, ctx, env_templates)?)
             }
-            let closure = scope_snapshot(st)
             let caller_id: u64 = st.macros.len()
+            let closure = scope_snapshot_locals(st, ctx)
+            let set_self: bool = for i in 0u64..closure.len() {
+                if closure[i].key == "caller" {
+                    closure[i].value = .Macro(caller_id)
+                    break true
+                }
+            } else {
+                false
+            }
+            if !set_self {
+                closure.push(MapEntry { key: "caller", value: .Macro(caller_id) })
+            }
+            let may_reenter: bool = stmts_may_reenter(body.view_of())
             st.macros.push(MacroDef {
                 name: "caller",
                 params: caller_params.clone(),
@@ -1484,20 +2641,21 @@ priv fn eval_stmt_inner(
                 closure: move closure,
                 auto_escape: st.auto_escape,
                 filename: st.filename.clone(),
+                may_reenter,
             })
-            let res = eval_call(mut st, callee, call_args.view_of(), .Some(caller_id))?
-            write_escaped(mut out, st.auto_escape, res, undef)?
+            let res = eval_call(mut st, callee, call_args.view_of(), .Some(caller_id), ctx, env_templates)?
+            write_escaped_builder(mut out, st.auto_escape, res, undef)?
             .Normal
         },
         .Block { name, .. } => {
-            render_block_at(mut st, name, 0u64, mut out)?
+            render_block_at(mut st, name, 0u64, ctx, env_templates, mut out)?
             .Normal
         },
         .Extends { .. } => {
             fail make_error(.InvalidOperation, "extends cannot appear here")
         },
         .Include { template, ignore_missing } => {
-            let tv = eval_expr_node(mut st, template)?
+            let tv = eval_expr_node(mut st, template, ctx, env_templates)?
             let candidates: Vec<str> = match tv {
                 .Str(s) | .SafeStr(s) => {
                     let one: Vec<str> = []
@@ -1518,7 +2676,7 @@ priv fn eval_stmt_inner(
             let loaded: Option<TemplateAst> = .None
             for cand in candidates {
                 let maybe: Option<TemplateAst> = try {
-                    .Some(load_template_ast(st, cand)?)
+                    .Some(load_template_ast(st, env_templates, cand)?)
                 } catch {
                     Error { kind: .TemplateNotFound, .. } => .None,
                     other => fail other,
@@ -1550,26 +2708,26 @@ priv fn eval_stmt_inner(
                         st.blocks = move saved_blocks
                         st.active_blocks = move saved_active
                     }
-                    eval_template(mut st, inc_ast, mut out)?
+                    eval_template(mut st, inc_ast, ctx, env_templates, mut out)?
                 },
             }
             .Normal
         },
         .Import { template, alias } => {
-            let tv = eval_expr_node(mut st, template)?
+            let tv = eval_expr_node(mut st, template, ctx, env_templates)?
             let .Some(tname) = tv.as_str() else {
                 fail make_error(.InvalidOperation, "import template name must be a string")
             }
-            let exports = eval_import_module(mut st, tname)?
+            let exports = eval_import_module(mut st, tname, ctx, env_templates)?
             scope_set(mut st, alias, .Map(move exports))
             .Normal
         },
         .FromImport { template, names } => {
-            let tv = eval_expr_node(mut st, template)?
+            let tv = eval_expr_node(mut st, template, ctx, env_templates)?
             let .Some(tname) = tv.as_str() else {
                 fail make_error(.InvalidOperation, "from-import template name must be a string")
             }
-            let exports = eval_import_module(mut st, tname)?
+            let exports = eval_import_module(mut st, tname, ctx, env_templates)?
             for item in names {
                 let found: Value = .Undefined
                 for e in exports {
@@ -1583,7 +2741,7 @@ priv fn eval_stmt_inner(
             .Normal
         },
         .Do { expr } => {
-            let _ = eval_expr_node(mut st, expr)?
+            let _ = eval_expr_node(mut st, expr, ctx, env_templates)?
             .Normal
         },
         .Break => .Break,
@@ -1609,6 +2767,8 @@ priv fn stmts_contain_extends(stmts: [Stmt]) -> bool {
 priv fn exec_child_stmts(
     mut st: EvalState,
     stmts: [Stmt],
+    ctx: Value,
+    env_templates: std.SecureMap<str, TemplateAst>,
     mut parent_out: Option<str>,
 ) needs { TemplateLoader } fails { Error } {
     let ae = st.auto_escape
@@ -1620,7 +2780,7 @@ priv fn exec_child_stmts(
                 if parent_out is .Some(_) {
                     fail make_error(.InvalidOperation, "cannot extend twice").with_location(fname, sp)
                 }
-                let tv = eval_expr_node(mut st, template)?
+                let tv = eval_expr_node(mut st, template, ctx, env_templates)?
                 let .Some(pname) = tv.as_str() else {
                     fail make_error(.InvalidOperation, "extends template name must be a string").with_location(fname, sp)
                 }
@@ -1636,16 +2796,15 @@ priv fn exec_child_stmts(
                 collect_blocks_from_stmts(mut st, body.view_of(), fname, ae)
             },
             .If { cond, true_body, false_body } => {
-                let cv = eval_expr_node(mut st, cond)?
-                if val_is_true_checked(cv, st.config.undefined_behavior)? {
-                    exec_child_stmts(mut st, true_body.view_of(), mut parent_out)?
+                if eval_cond_fast(mut st, cond, ctx, env_templates, st.config.undefined_behavior)? {
+                    exec_child_stmts(mut st, true_body.view_of(), ctx, env_templates, mut parent_out)?
                 } else {
-                    exec_child_stmts(mut st, false_body.view_of(), mut parent_out)?
+                    exec_child_stmts(mut st, false_body.view_of(), ctx, env_templates, mut parent_out)?
                 }
             },
             .Set { .. } | .SetBlock { .. } | .Macro { .. } | .Import { .. } | .FromImport { .. } | .Do { .. } => {
-                let discard: str = ""
-                let _ = eval_stmt_inner(mut st, s, mut discard)?
+                let discard = std.text.Builder.new()
+                let _ = eval_stmt_inner(mut st, s, ctx, env_templates, mut discard)?
             },
             _ => {},
         }
@@ -1656,15 +2815,17 @@ priv fn exec_child_stmts(
 priv fn eval_template(
     mut st: EvalState,
     ast: TemplateAst,
-    mut out: str,
+    ctx: Value,
+    env_templates: std.SecureMap<str, TemplateAst>,
+    mut out: std.text.Builder,
 ) needs { TemplateLoader } fails { Error } {
     if stmts_contain_extends(ast.body.view_of()) {
         let parent_name: Option<str> = .None
-        exec_child_stmts(mut st, ast.body.view_of(), mut parent_name)?
+        exec_child_stmts(mut st, ast.body.view_of(), ctx, env_templates, mut parent_name)?
         if parent_name is .Some(pname) {
             eval_enter_depth(mut st)?
             defer { st.depth -= 1u64 }
-            let parent_ast = load_template_ast(st, pname)?
+            let parent_ast = load_template_ast(st, env_templates, pname)?
             let prev_ae = st.auto_escape
             let prev_file = st.filename.clone()
             st.auto_escape = resolve_auto_escape(st.config, pname)
@@ -1673,10 +2834,10 @@ priv fn eval_template(
                 st.auto_escape = prev_ae
                 st.filename = prev_file
             }
-            eval_template(mut st, parent_ast, mut out)?
+            eval_template(mut st, parent_ast, ctx, env_templates, mut out)?
             return
         }
     }
     collect_blocks_from_stmts(mut st, ast.body.view_of(), st.filename, st.auto_escape)
-    let _ = eval_stmts(mut st, ast.body.view_of(), mut out)?
+    let _ = eval_stmts(mut st, ast.body.view_of(), ctx, env_templates, mut out)?
 }

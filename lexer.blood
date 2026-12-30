@@ -136,10 +136,8 @@ priv struct RawTagHit {
     pub ws_after: WsControl
 }
 
+@derive(Copy)
 priv struct Lexer {
-    pub source: str
-    pub filename: str
-    pub syntax: SyntaxConfig
     pub pos: u64
     pub line: u32
     pub col: u32
@@ -220,52 +218,93 @@ priv fn find_bytes_from(hay: [u8], from: u64, needle: [u8]) -> Option<u64> {
     .None
 }
 
-priv fn find_next_start_marker(src: str, from: u64, syntax: SyntaxConfig) -> Option<MarkerHit> {
-    let bs: [u8] = src
+priv fn find_next_start_marker(bs: [u8], from: u64, syntax: SyntaxConfig) -> Option<MarkerHit> {
+    let n: u64 = bs.len()
     let var_b: [u8] = syntax.variable_start
     let blk_b: [u8] = syntax.block_start
     let cmt_b: [u8] = syntax.comment_start
 
-    let hit_var = find_bytes_from(bs, from, var_b)
-    let hit_blk = find_bytes_from(bs, from, blk_b)
-    let hit_cmt = find_bytes_from(bs, from, cmt_b)
+    // Fast path for standard Jinja2 delimiters `{{`, `{%`, `{#`: single linear scan.
+    if var_b.len() == 2u64 && blk_b.len() == 2u64 && cmt_b.len() == 2u64
+        && var_b[0] == '{' && var_b[1] == '{'
+        && blk_b[0] == '{' && blk_b[1] == '%'
+        && cmt_b[0] == '{' && cmt_b[1] == '#'
+    {
+        if from + 2u64 > n {
+            return .None
+        }
+        let lim: u64 = n - 1u64
+        let i: u64 = from
+        while i < lim {
+            if bs[i] == '{' {
+                let b1: u8 = bs[i + 1u64]
+                if b1 == '{' {
+                    let ws = ws_from_opt_byte(bs, i + 2u64)
+                    return .Some(MarkerHit {
+                        offset: i,
+                        marker: .Variable,
+                        marker_len: 2u64 + ws_len(ws),
+                        ws,
+                    })
+                } else if b1 == '%' {
+                    let ws = ws_from_opt_byte(bs, i + 2u64)
+                    return .Some(MarkerHit {
+                        offset: i,
+                        marker: .Block,
+                        marker_len: 2u64 + ws_len(ws),
+                        ws,
+                    })
+                } else if b1 == '#' {
+                    let ws = ws_from_opt_byte(bs, i + 2u64)
+                    return .Some(MarkerHit {
+                        offset: i,
+                        marker: .Comment,
+                        marker_len: 2u64 + ws_len(ws),
+                        ws,
+                    })
+                }
+            }
+            i += 1u64
+        }
+        return .None
+    }
 
-    let best: Option<MarkerHit> = .None
-    if hit_var is .Some(pos) {
-        let len = var_b.len()
-        let ws = ws_from_opt_byte(bs, pos + len)
-        best = .Some(MarkerHit { offset: pos, marker: .Variable, marker_len: len + ws_len(ws), ws })
+    // General single-pass scan for custom delimiters.
+    let v0: u8 = var_b[0]
+    let b0: u8 = blk_b[0]
+    let c0: u8 = cmt_b[0]
+    let i: u64 = from
+    while i < n {
+        let ch: u8 = bs[i]
+        if ch == v0 || ch == b0 || ch == c0 {
+            let match_var: bool = ch == v0 && bytes_starts_with_at(bs, i, var_b)
+            let match_blk: bool = ch == b0 && bytes_starts_with_at(bs, i, blk_b)
+            let match_cmt: bool = ch == c0 && bytes_starts_with_at(bs, i, cmt_b)
+            if match_var || match_blk || match_cmt {
+                if match_blk && (!match_var || blk_b.len() > var_b.len()) {
+                    let len = blk_b.len()
+                    let ws = ws_from_opt_byte(bs, i + len)
+                    return .Some(MarkerHit { offset: i, marker: .Block, marker_len: len + ws_len(ws), ws })
+                }
+                if match_var {
+                    let len = var_b.len()
+                    let ws = ws_from_opt_byte(bs, i + len)
+                    return .Some(MarkerHit { offset: i, marker: .Variable, marker_len: len + ws_len(ws), ws })
+                }
+                let len = cmt_b.len()
+                let ws = ws_from_opt_byte(bs, i + len)
+                return .Some(MarkerHit { offset: i, marker: .Comment, marker_len: len + ws_len(ws), ws })
+            }
+        }
+        i += 1u64
     }
-    if hit_blk is .Some(pos) {
-        let len = blk_b.len()
-        let take: bool = match best {
-            .None => true,
-            .Some(cur) => pos < cur.offset || (pos == cur.offset && len > var_b.len()),
-        }
-        if take {
-            let ws = ws_from_opt_byte(bs, pos + len)
-            best = .Some(MarkerHit { offset: pos, marker: .Block, marker_len: len + ws_len(ws), ws })
-        }
-    }
-    if hit_cmt is .Some(pos) {
-        let len = cmt_b.len()
-        let take: bool = match best {
-            .None => true,
-            .Some(cur) => pos < cur.offset,
-        }
-        if take {
-            let ws = ws_from_opt_byte(bs, pos + len)
-            best = .Some(MarkerHit { offset: pos, marker: .Comment, marker_len: len + ws_len(ws), ws })
-        }
-    }
-    best
+    .None
 }
 
-priv fn should_lstrip_block(flag: bool, marker: StartMarker, src: str, marker_pos: u64) -> bool {
+priv fn should_lstrip_block(flag: bool, marker: StartMarker, bs: [u8], marker_pos: u64) -> bool {
     if !flag || marker is .Variable {
         return false
     }
-    let bs: [u8] = src
     let i: u64 = marker_pos
     while i > 0u64 {
         i -= 1u64
@@ -363,7 +402,7 @@ priv fn lex_span(lx: Lexer, start: LexLoc) -> Span {
     }
 }
 
-priv fn lex_error(lx: Lexer, detail: str) -> Error {
+priv fn lex_error(lx: Lexer, filename: str, detail: str) -> Error {
     let loc = lex_loc(lx)
     let end_col: u32 = loc.col + 1u32
     let end_off: u64 = loc.offset + 1u64
@@ -375,11 +414,16 @@ priv fn lex_error(lx: Lexer, detail: str) -> Error {
         end_col,
         end_offset: end_off,
     }
-    syntax_err_at(lx.filename, span, detail)
+    syntax_err_at(filename, span, detail)
 }
 
-priv fn lex_advance(mut lx: Lexer, count: u64) {
-    let bs: [u8] = lx.source
+@inline
+priv fn lex_advance_ascii(mut lx: Lexer, count: u64) {
+    lx.pos += count
+    lx.col += count.to_u32()
+}
+
+priv fn lex_advance(mut lx: Lexer, src: str, bs: [u8], count: u64) {
     let limit: u64 = std.num.min<u64>(lx.pos + count, bs.len())
     let i: u64 = lx.pos
     while i < limit {
@@ -392,7 +436,7 @@ priv fn lex_advance(mut lx: Lexer, count: u64) {
             lx.col += 1u32
             i += 1u64
         } else {
-            let dec = std.text.decode_char(lx.source, i)
+            let dec = std.text.decode_char(src, i)
             lx.col += 1u32
             i += dec.len
         }
@@ -400,36 +444,45 @@ priv fn lex_advance(mut lx: Lexer, count: u64) {
     lx.pos = limit
 }
 
-priv fn lex_skip_ws(mut lx: Lexer) {
-    let bs: [u8] = lx.source
+priv fn lex_skip_ws(mut lx: Lexer, bs: [u8]) {
     let n: u64 = bs.len()
-    let start: u64 = lx.pos
-    let i: u64 = start
-    while i < n && is_ws_byte(bs[i]) {
-        i += 1u64
+    let i: u64 = lx.pos
+    while i < n {
+        let b: u8 = bs[i]
+        if b == ' ' || b == '\t' || b == '\r' || b == 0x0bu8 || b == 0x0cu8 {
+            lx.col += 1u32
+            i += 1u64
+        } else if b == '\n' {
+            lx.line += 1u32
+            lx.col = 0u32
+            i += 1u64
+        } else {
+            break
+        }
     }
-    if i > start {
-        lex_advance(mut lx, i - start)
-    }
+    lx.pos = i
 }
 
-priv fn lex_skip_newline_if_trim_blocks(mut lx: Lexer) {
-    if !lx.syntax.trim_blocks {
+priv fn lex_skip_newline_if_trim_blocks(mut lx: Lexer, bs: [u8], syntax: SyntaxConfig) {
+    if !syntax.trim_blocks {
         return
     }
-    let bs: [u8] = lx.source
-    if lx.pos < bs.len() && bs[lx.pos] == '\r' {
-        lex_advance(mut lx, 1u64)
+    let n: u64 = bs.len()
+    if lx.pos < n && bs[lx.pos] == '\r' {
+        lx.pos += 1u64
+        lx.col += 1u32
     }
-    if lx.pos < bs.len() && bs[lx.pos] == '\n' {
-        lex_advance(mut lx, 1u64)
+    if lx.pos < n && bs[lx.pos] == '\n' {
+        lx.pos += 1u64
+        lx.line += 1u32
+        lx.col = 0u32
     }
 }
 
-priv fn lex_handle_tail_ws(mut lx: Lexer, ws: WsControl) {
+priv fn lex_handle_tail_ws(mut lx: Lexer, bs: [u8], syntax: SyntaxConfig, ws: WsControl) {
     match ws {
         .Preserve => {},
-        .Default => lex_skip_newline_if_trim_blocks(mut lx),
+        .Default => lex_skip_newline_if_trim_blocks(mut lx, bs, syntax),
         .Remove => lx.trim_leading_ws = true,
     }
 }
@@ -628,17 +681,18 @@ priv fn unescape_jinja_str(raw: str, filename: str, span: Span) -> str fails { E
     out
 }
 
-priv fn lex_eat_string(mut lx: Lexer, delim: u8) -> Token fails { Error } {
+priv fn lex_eat_string(mut lx: Lexer, src: str, bs: [u8], filename: str, delim: u8) -> Token fails { Error } {
     let start_loc = lex_loc(lx)
-    let bs: [u8] = lx.source
     let n: u64 = bs.len()
     let i: u64 = lx.pos + 1u64
     let escaped: bool = false
     let has_escapes: bool = false
+    let all_plain_ascii: bool = true
     while i < n {
         let c: u8 = bs[i]
         if escaped {
             escaped = false
+            if c == '\n' || c >= 128u8 { all_plain_ascii = false }
             i += 1u64
         } else if c == '\\' {
             escaped = true
@@ -647,20 +701,26 @@ priv fn lex_eat_string(mut lx: Lexer, delim: u8) -> Token fails { Error } {
         } else if c == delim {
             break
         } else {
+            if c == '\n' || c >= 128u8 { all_plain_ascii = false }
             i += 1u64
         }
     }
     if escaped || i >= n || bs[i] != delim {
-        lex_advance(mut lx, n - lx.pos)
-        fail lex_error(lx, "unexpected end of string")
+        lex_advance(mut lx, src, bs, n - lx.pos)
+        fail lex_error(lx, filename, "unexpected end of string")
     }
     let content_start: u64 = lx.pos + 1u64
     let content_end: u64 = i
-    lex_advance(mut lx, (i - lx.pos) + 1u64)
+    let step: u64 = (i - lx.pos) + 1u64
+    if all_plain_ascii {
+        lex_advance_ascii(mut lx, step)
+    } else {
+        lex_advance(mut lx, src, bs, step)
+    }
     let span = lex_span(lx, start_loc)
-    let raw: view str = lx.source[content_start..content_end]
+    let raw: view str = src[content_start..content_end]
     let text: str = if has_escapes {
-        unescape_jinja_str(raw, lx.filename, span)?
+        unescape_jinja_str(raw, filename, span)?
     } else {
         raw.to_owned()
     }
@@ -688,9 +748,8 @@ priv enum NumState {
     ExponentSign
 }
 
-priv fn lex_eat_number(mut lx: Lexer) -> Token fails { Error } {
+priv fn lex_eat_number(mut lx: Lexer, src: str, bs: [u8], filename: str) -> Token fails { Error } {
     let start_loc = lex_loc(lx)
-    let bs: [u8] = lx.source
     let n: u64 = bs.len()
     let after_dot: bool = lx.pos > 0u64 && bs[lx.pos - 1u64] == '.'
 
@@ -701,15 +760,15 @@ priv fn lex_eat_number(mut lx: Lexer) -> Token fails { Error } {
         if p1 == 'b' || p1 == 'B' {
             radix = 2u8
             state = .RadixInteger
-            lex_advance(mut lx, 2u64)
+            lex_advance_ascii(mut lx, 2u64)
         } else if p1 == 'o' || p1 == 'O' {
             radix = 8u8
             state = .RadixInteger
-            lex_advance(mut lx, 2u64)
+            lex_advance_ascii(mut lx, 2u64)
         } else if p1 == 'x' || p1 == 'X' {
             radix = 16u8
             state = .RadixInteger
-            lex_advance(mut lx, 2u64)
+            lex_advance_ascii(mut lx, 2u64)
         }
     }
 
@@ -757,18 +816,29 @@ priv fn lex_eat_number(mut lx: Lexer) -> Token fails { Error } {
     }
 
     let raw_len: u64 = p - num_start
-    lex_advance(mut lx, raw_len)
+    lex_advance_ascii(mut lx, raw_len)
     let span = lex_span(lx, start_loc)
-    let raw: str = lx.source[num_start..p].clone()
+
+    // Fast path for plain decimal integers (zero string allocation).
+    if state is .Integer && !has_underscore && raw_len > 0u64 && raw_len <= 19u64 {
+        let acc: u64 = 0u64
+        for idx in num_start..p {
+            acc = acc * 10u64 + (bs[idx] - '0').to_u64()
+        }
+        return Token { kind: .Int, text: "", int_val: acc, float_val: 0.0f64, span }
+    }
+
+    let raw: str = src[num_start..p].clone()
     if has_underscore && raw.ends_with("_") {
-        fail syntax_err_at(lx.filename, span, "'_' may not occur at end of number")
+        fail syntax_err_at(filename, span, "'_' may not occur at end of number")
     }
     let cleaned: str = if has_underscore { raw.replace("_", "") } else { raw }
     let is_float: bool = !(state is .Integer | .RadixInteger)
     if is_float {
         // Handle trailing decimal point like `42.` or `1.e5` which std.num.parse_f64 may want normalized
         let norm: str = if cleaned.ends_with(".") {
-            let s = cleaned.clone()
+            let s: str = std.text.with_capacity(cleaned.len() + 1u64)
+            s.push(cleaned)
             s.push("0")
             s
         } else if cleaned.contains(".e") {
@@ -776,41 +846,47 @@ priv fn lex_eat_number(mut lx: Lexer) -> Token fails { Error } {
         } else if cleaned.contains(".E") {
             cleaned.replace(".E", ".0E")
         } else {
-            cleaned.clone()
+            cleaned
         }
         let fv: f64 = try {
             std.num.parse_f64(norm)?
         } catch {
-            std.Malformed { .. } => fail syntax_err_at(lx.filename, span, "invalid float")
+            std.Malformed { .. } => fail syntax_err_at(filename, span, "invalid float")
         }
         Token { kind: .Float, text: "", int_val: 0u64, float_val: fv, span }
     } else {
         if cleaned.is_empty() {
-            fail syntax_err_at(lx.filename, span, "invalid integer")
+            fail syntax_err_at(filename, span, "invalid integer")
         }
         let iv: u64 = try {
             std.num.parse_u64_radix(cleaned, radix)?
         } catch {
-            std.Malformed { .. } => fail syntax_err_at(lx.filename, span, "invalid integer"),
-            std.Overflow {} => fail syntax_err_at(lx.filename, span, "invalid integer (too large)"),
+            std.Malformed { .. } => fail syntax_err_at(filename, span, "invalid integer"),
+            std.Overflow {} => fail syntax_err_at(filename, span, "invalid integer (too large)"),
         }
         Token { kind: .Int, text: "", int_val: iv, float_val: 0.0f64, span }
     }
 }
 
-priv fn lex_handle_raw(mut lx: Lexer, ws_start: WsControl) -> Token fails { Error } {
-    let bs: [u8] = lx.source
-    let blk_start_b: [u8] = lx.syntax.block_start
+priv fn lex_handle_raw(
+    mut lx: Lexer,
+    src: str,
+    bs: [u8],
+    filename: str,
+    syntax: SyntaxConfig,
+    ws_start: WsControl,
+) -> Token fails { Error } {
+    let blk_start_b: [u8] = syntax.block_start
     let search_from: u64 = lx.pos
     while find_bytes_from(bs, search_from, blk_start_b) is .Some(hit_pos) {
         let after_start: u64 = hit_pos + blk_start_b.len()
-        if skip_basic_tag(bs, after_start, "endraw", lx.syntax.block_end, true) is .Some(end_hit) {
+        if skip_basic_tag(bs, after_start, "endraw", syntax.block_end, true) is .Some(end_hit) {
             let ws_before = ws_from_opt_byte(bs, after_start)
             let raw_start: u64 = lx.pos
             let raw_end: u64 = hit_pos
             let adj_start: u64 = match ws_start {
                 .Default => {
-                    if lx.syntax.trim_blocks {
+                    if syntax.trim_blocks {
                         let s: u64 = raw_start
                         if s < raw_end && bs[s] == '\r' { s += 1u64 }
                         if s < raw_end && bs[s] == '\n' { s += 1u64 }
@@ -824,7 +900,7 @@ priv fn lex_handle_raw(mut lx: Lexer, ws_start: WsControl) -> Token fails { Erro
             }
             let adj_end: u64 = match ws_before {
                 .Default => {
-                    if lx.syntax.lstrip_blocks {
+                    if syntax.lstrip_blocks {
                         lstrip_block_end(bs, adj_start, raw_end)
                     } else {
                         raw_end
@@ -833,20 +909,20 @@ priv fn lex_handle_raw(mut lx: Lexer, ws_start: WsControl) -> Token fails { Erro
                 .Remove => trim_end_ws_offset(bs, adj_start, raw_end),
                 .Preserve => raw_end,
             }
-            lex_advance(mut lx, adj_start - raw_start)
+            lex_advance(mut lx, src, bs, adj_start - raw_start)
             let span_start = lex_loc(lx)
-            lex_advance(mut lx, adj_end - adj_start)
+            lex_advance(mut lx, src, bs, adj_end - adj_start)
             let span = lex_span(lx, span_start)
-            let text: str = lx.source[adj_start..adj_end].clone()
-            lex_advance(mut lx, raw_end - adj_end)
-            lex_advance(mut lx, blk_start_b.len() + end_hit.consumed)
-            lex_handle_tail_ws(mut lx, end_hit.ws_after)
+            let text: str = src[adj_start..adj_end].clone()
+            lex_advance(mut lx, src, bs, raw_end - adj_end)
+            lex_advance(mut lx, src, bs, blk_start_b.len() + end_hit.consumed)
+            lex_handle_tail_ws(mut lx, bs, syntax, end_hit.ws_after)
             return Token { kind: .TemplateData, text, int_val: 0u64, float_val: 0.0f64, span }
         }
         search_from = after_start
     }
-    lex_advance(mut lx, bs.len() - lx.pos)
-    fail lex_error(lx, "unexpected end of raw block")
+    lex_advance(mut lx, src, bs, bs.len() - lx.pos)
+    fail lex_error(lx, filename, "unexpected end of raw block")
 }
 
 /// Tokenize a full template (or standalone expression when `in_expr` is `true`).
@@ -857,24 +933,23 @@ pub fn tokenize(
     syntax: SyntaxConfig,
 ) -> Vec<Token> fails { Error } {
     syntax.validate()?
-    let effective_src: str = if !in_expr && !syntax.keep_trailing_newline {
-        let end: u64 = input.len()
-        let bs: [u8] = input
-        if end > 0u64 && bs[end - 1u64] == '\n' {
+    let in_bs: [u8] = input
+    let eff_end: u64 = if !in_expr && !syntax.keep_trailing_newline {
+        let end: u64 = in_bs.len()
+        if end > 0u64 && in_bs[end - 1u64] == '\n' {
             end -= 1u64
-            if end > 0u64 && bs[end - 1u64] == '\r' {
+            if end > 0u64 && in_bs[end - 1u64] == '\r' {
                 end -= 1u64
             }
         }
-        input[0..end].clone()
+        end
     } else {
-        input.clone()
+        in_bs.len()
     }
+    let src: view str = input[0..eff_end]
+    let bs: [u8] = src
 
     let lx = Lexer {
-        source: effective_src,
-        filename: filename.clone(),
-        syntax: syntax.clone(),
         pos: 0u64,
         line: 1u32,
         col: 0u32,
@@ -885,8 +960,8 @@ pub fn tokenize(
         pending_marker: .None,
     }
 
-    let out: Vec<Token> = []
-    let n: u64 = lx.source.len()
+    let n: u64 = bs.len()
+    let out: Vec<Token> = Vec.with_capacity(n / 8u64 + 16u64)
 
     while lx.pos < n || lx.pending_marker is .Some(_) {
         match lx.state {
@@ -895,38 +970,36 @@ pub fn tokenize(
                     lx.pending_marker = .None
                     match hit.marker {
                         .Comment => {
-                            let cmt_end_b: [u8] = lx.syntax.comment_end
-                            let bs: [u8] = lx.source
+                            let cmt_end_b: [u8] = syntax.comment_end
                             let body_start: u64 = lx.pos + hit.marker_len
                             let .Some(end_pos) = find_bytes_from(bs, body_start, cmt_end_b) else {
-                                lex_advance(mut lx, n - lx.pos)
-                                fail lex_error(lx, "unexpected end of comment")
+                                lex_advance(mut lx, src, bs, n - lx.pos)
+                                fail lex_error(lx, filename, "unexpected end of comment")
                             }
                             let ws_after: WsControl = if end_pos > body_start {
                                 ws_from_opt_byte(bs, end_pos - 1u64)
                             } else {
                                 .Default
                             }
-                            lex_advance(mut lx, (end_pos + cmt_end_b.len()) - lx.pos)
-                            lex_handle_tail_ws(mut lx, ws_after)
+                            lex_advance(mut lx, src, bs, (end_pos + cmt_end_b.len()) - lx.pos)
+                            lex_handle_tail_ws(mut lx, bs, syntax, ws_after)
                         },
                         .Variable => {
                             let loc = lex_loc(lx)
-                            lex_advance(mut lx, hit.marker_len)
+                            lex_advance(mut lx, src, bs, hit.marker_len)
                             lx.state = .Variable
                             out.push(simple_tok(.VariableStart, lex_span(lx, loc)))
                         },
                         .Block => {
-                            let bs: [u8] = lx.source
-                            if skip_basic_tag(bs, lx.pos + hit.marker_len, "raw", lx.syntax.block_end, false)
+                            if skip_basic_tag(bs, lx.pos + hit.marker_len, "raw", syntax.block_end, false)
                                 is .Some(raw_hit)
                             {
-                                lex_advance(mut lx, hit.marker_len + raw_hit.consumed)
-                                let raw_tok = lex_handle_raw(mut lx, raw_hit.ws_after)?
+                                lex_advance(mut lx, src, bs, hit.marker_len + raw_hit.consumed)
+                                let raw_tok = lex_handle_raw(mut lx, src, bs, filename, syntax, raw_hit.ws_after)?
                                 out.push(move raw_tok)
                             } else {
                                 let loc = lex_loc(lx)
-                                lex_advance(mut lx, hit.marker_len)
+                                lex_advance(mut lx, src, bs, hit.marker_len)
                                 lx.state = .Block
                                 out.push(simple_tok(.BlockStart, lex_span(lx, loc)))
                             }
@@ -936,19 +1009,18 @@ pub fn tokenize(
                 }
                 if lx.trim_leading_ws {
                     lx.trim_leading_ws = false
-                    lex_skip_ws(mut lx)
+                    lex_skip_ws(mut lx, bs)
                     if lx.pos >= n { break }
                 }
                 let old_loc = lex_loc(lx)
-                let bs: [u8] = lx.source
-                match find_next_start_marker(lx.source, lx.pos, lx.syntax) {
+                match find_next_start_marker(bs, lx.pos, syntax) {
                     .Some(hit) => {
                         lx.pending_marker = .Some(hit)
                         let data_end: u64 = match hit.ws {
                             .Remove => trim_end_ws_offset(bs, lx.pos, hit.offset),
                             .Preserve => hit.offset,
                             .Default => {
-                                if should_lstrip_block(lx.syntax.lstrip_blocks, hit.marker, lx.source, hit.offset) {
+                                if should_lstrip_block(syntax.lstrip_blocks, hit.marker, bs, hit.offset) {
                                     lstrip_block_end(bs, lx.pos, hit.offset)
                                 } else {
                                     hit.offset
@@ -957,28 +1029,28 @@ pub fn tokenize(
                         }
                         if data_end > lx.pos {
                             let start_off: u64 = lx.pos
-                            lex_advance(mut lx, data_end - lx.pos)
+                            lex_advance(mut lx, src, bs, data_end - lx.pos)
                             let span = lex_span(lx, old_loc)
                             out.push(Token {
                                 kind: .TemplateData,
-                                text: lx.source[start_off..data_end].clone(),
+                                text: src[start_off..data_end].clone(),
                                 int_val: 0u64,
                                 float_val: 0.0f64,
                                 span,
                             })
                         }
                         if hit.offset > lx.pos {
-                            lex_advance(mut lx, hit.offset - lx.pos)
+                            lex_advance(mut lx, src, bs, hit.offset - lx.pos)
                         }
                     },
                     .None => {
                         let start_off: u64 = lx.pos
-                        lex_advance(mut lx, n - lx.pos)
+                        lex_advance(mut lx, src, bs, n - lx.pos)
                         let span = lex_span(lx, old_loc)
                         if n > start_off {
                             out.push(Token {
                                 kind: .TemplateData,
-                                text: lx.source[start_off..n].clone(),
+                                text: src[start_off..n].clone(),
                                 int_val: 0u64,
                                 float_val: 0.0f64,
                                 span,
@@ -988,19 +1060,18 @@ pub fn tokenize(
                 }
             },
             .Block | .Variable => {
-                lex_skip_ws(mut lx)
+                lex_skip_ws(mut lx, bs)
                 if lx.pos >= n { break }
-                let bs: [u8] = lx.source
                 let old_loc = lex_loc(lx)
 
                 if lx.paren_balance == 0i64 && !lx.in_expr_only {
                     if lx.state is .Block {
-                        let end_b: [u8] = lx.syntax.block_end
+                        let end_b: [u8] = syntax.block_end
                         if (bs[lx.pos] == '-' || bs[lx.pos] == '+')
                             && bytes_starts_with_at(bs, lx.pos + 1u64, end_b)
                         {
                             let is_minus: bool = bs[lx.pos] == '-'
-                            lex_advance(mut lx, 1u64 + end_b.len())
+                            lex_advance(mut lx, src, bs, 1u64 + end_b.len())
                             let span = lex_span(lx, old_loc)
                             lx.state = .Template
                             if is_minus {
@@ -1010,20 +1081,20 @@ pub fn tokenize(
                             continue
                         }
                         if bytes_starts_with_at(bs, lx.pos, end_b) {
-                            lex_advance(mut lx, end_b.len())
+                            lex_advance(mut lx, src, bs, end_b.len())
                             let span = lex_span(lx, old_loc)
                             lx.state = .Template
-                            lex_skip_newline_if_trim_blocks(mut lx)
+                            lex_skip_newline_if_trim_blocks(mut lx, bs, syntax)
                             out.push(simple_tok(.BlockEnd, span))
                             continue
                         }
                     } else {
-                        let end_b: [u8] = lx.syntax.variable_end
+                        let end_b: [u8] = syntax.variable_end
                         if (bs[lx.pos] == '-' || bs[lx.pos] == '+')
                             && bytes_starts_with_at(bs, lx.pos + 1u64, end_b)
                         {
                             let is_minus: bool = bs[lx.pos] == '-'
-                            lex_advance(mut lx, 1u64 + end_b.len())
+                            lex_advance(mut lx, src, bs, 1u64 + end_b.len())
                             let span = lex_span(lx, old_loc)
                             lx.state = .Template
                             if is_minus {
@@ -1033,7 +1104,7 @@ pub fn tokenize(
                             continue
                         }
                         if bytes_starts_with_at(bs, lx.pos, end_b) {
-                            lex_advance(mut lx, end_b.len())
+                            lex_advance(mut lx, src, bs, end_b.len())
                             let span = lex_span(lx, old_loc)
                             lx.state = .Template
                             out.push(simple_tok(.VariableEnd, span))
@@ -1045,107 +1116,122 @@ pub fn tokenize(
                 let c: u8 = bs[lx.pos]
                 let next_c: u8 = if lx.pos + 1u64 < n { bs[lx.pos + 1u64] } else { 0u8 }
 
-                if c == '/' && next_c == '/' {
-                    lex_advance(mut lx, 2u64)
-                    out.push(simple_tok(.FloorDiv, lex_span(lx, old_loc)))
-                } else if c == '*' && next_c == '*' {
-                    lex_advance(mut lx, 2u64)
-                    out.push(simple_tok(.Pow, lex_span(lx, old_loc)))
-                } else if c == '=' && next_c == '=' {
-                    lex_advance(mut lx, 2u64)
-                    out.push(simple_tok(.Eq, lex_span(lx, old_loc)))
-                } else if c == '!' && next_c == '=' {
-                    lex_advance(mut lx, 2u64)
-                    out.push(simple_tok(.Ne, lex_span(lx, old_loc)))
-                } else if c == '>' && next_c == '=' {
-                    lex_advance(mut lx, 2u64)
-                    out.push(simple_tok(.Gte, lex_span(lx, old_loc)))
-                } else if c == '<' && next_c == '=' {
-                    lex_advance(mut lx, 2u64)
-                    out.push(simple_tok(.Lte, lex_span(lx, old_loc)))
-                } else if c == '+' {
-                    lex_advance(mut lx, 1u64)
-                    out.push(simple_tok(.Plus, lex_span(lx, old_loc)))
-                } else if c == '-' {
-                    lex_advance(mut lx, 1u64)
-                    out.push(simple_tok(.Minus, lex_span(lx, old_loc)))
-                } else if c == '*' {
-                    lex_advance(mut lx, 1u64)
-                    out.push(simple_tok(.Mul, lex_span(lx, old_loc)))
-                } else if c == '/' {
-                    lex_advance(mut lx, 1u64)
-                    out.push(simple_tok(.Div, lex_span(lx, old_loc)))
-                } else if c == '%' {
-                    lex_advance(mut lx, 1u64)
-                    out.push(simple_tok(.Mod, lex_span(lx, old_loc)))
-                } else if c == '.' {
-                    lex_advance(mut lx, 1u64)
-                    out.push(simple_tok(.Dot, lex_span(lx, old_loc)))
-                } else if c == ',' {
-                    lex_advance(mut lx, 1u64)
-                    out.push(simple_tok(.Comma, lex_span(lx, old_loc)))
-                } else if c == ':' {
-                    lex_advance(mut lx, 1u64)
-                    out.push(simple_tok(.Colon, lex_span(lx, old_loc)))
-                } else if c == '~' {
-                    lex_advance(mut lx, 1u64)
-                    out.push(simple_tok(.Tilde, lex_span(lx, old_loc)))
-                } else if c == '=' {
-                    lex_advance(mut lx, 1u64)
-                    out.push(simple_tok(.Assign, lex_span(lx, old_loc)))
-                } else if c == '|' {
-                    lex_advance(mut lx, 1u64)
-                    out.push(simple_tok(.Pipe, lex_span(lx, old_loc)))
-                } else if c == '>' {
-                    lex_advance(mut lx, 1u64)
-                    out.push(simple_tok(.Gt, lex_span(lx, old_loc)))
-                } else if c == '<' {
-                    lex_advance(mut lx, 1u64)
-                    out.push(simple_tok(.Lt, lex_span(lx, old_loc)))
-                } else if c == '[' {
-                    lx.paren_balance += 1i64
-                    lex_advance(mut lx, 1u64)
-                    out.push(simple_tok(.BracketOpen, lex_span(lx, old_loc)))
-                } else if c == ']' {
-                    lx.paren_balance -= 1i64
-                    lex_advance(mut lx, 1u64)
-                    out.push(simple_tok(.BracketClose, lex_span(lx, old_loc)))
-                } else if c == '(' {
-                    lx.paren_balance += 1i64
-                    lex_advance(mut lx, 1u64)
-                    out.push(simple_tok(.ParenOpen, lex_span(lx, old_loc)))
-                } else if c == ')' {
-                    lx.paren_balance -= 1i64
-                    lex_advance(mut lx, 1u64)
-                    out.push(simple_tok(.ParenClose, lex_span(lx, old_loc)))
-                } else if c == '{' {
-                    lx.paren_balance += 1i64
-                    lex_advance(mut lx, 1u64)
-                    out.push(simple_tok(.BraceOpen, lex_span(lx, old_loc)))
-                } else if c == '}' {
-                    lx.paren_balance -= 1i64
-                    lex_advance(mut lx, 1u64)
-                    out.push(simple_tok(.BraceClose, lex_span(lx, old_loc)))
-                } else if c == '\'' || c == '"' {
-                    let tok = lex_eat_string(mut lx, c)?
-                    out.push(move tok)
-                } else if std.text.is_ascii_digit(c) {
-                    let tok = lex_eat_number(mut lx)?
-                    out.push(move tok)
-                } else if is_ident_start_byte(c) {
+                if is_ident_start_byte(c) {
                     let id_start: u64 = lx.pos
-                    let id_len: u64 = lex_ident_len_at(bs, id_start)
-                    lex_advance(mut lx, id_len)
+                    let id_end: u64 = id_start + 1u64
+                    let all_ascii: bool = c < 128u8
+                    while id_end < n {
+                        let b: u8 = bs[id_end]
+                        if is_ident_cont_byte(b) {
+                            if b >= 128u8 { all_ascii = false }
+                            id_end += 1u64
+                        } else {
+                            break
+                        }
+                    }
+                    let id_len: u64 = id_end - id_start
+                    if all_ascii {
+                        lex_advance_ascii(mut lx, id_len)
+                    } else {
+                        lex_advance(mut lx, src, bs, id_len)
+                    }
                     let span = lex_span(lx, old_loc)
                     out.push(Token {
                         kind: .Ident,
-                        text: lx.source[id_start..id_start + id_len].clone(),
+                        text: src[id_start..id_end].clone(),
                         int_val: 0u64,
                         float_val: 0.0f64,
                         span,
                     })
+                } else if c == '.' {
+                    lex_advance_ascii(mut lx, 1u64)
+                    out.push(simple_tok(.Dot, lex_span(lx, old_loc)))
+                } else if c == '|' {
+                    lex_advance_ascii(mut lx, 1u64)
+                    out.push(simple_tok(.Pipe, lex_span(lx, old_loc)))
+                } else if c == '(' {
+                    lx.paren_balance += 1i64
+                    lex_advance_ascii(mut lx, 1u64)
+                    out.push(simple_tok(.ParenOpen, lex_span(lx, old_loc)))
+                } else if c == ')' {
+                    lx.paren_balance -= 1i64
+                    lex_advance_ascii(mut lx, 1u64)
+                    out.push(simple_tok(.ParenClose, lex_span(lx, old_loc)))
+                } else if c == ',' {
+                    lex_advance_ascii(mut lx, 1u64)
+                    out.push(simple_tok(.Comma, lex_span(lx, old_loc)))
+                } else if c == '\'' || c == '"' {
+                    let tok = lex_eat_string(mut lx, src, bs, filename, c)?
+                    out.push(move tok)
+                } else if std.text.is_ascii_digit(c) {
+                    let tok = lex_eat_number(mut lx, src, bs, filename)?
+                    out.push(move tok)
+                } else if c == '/' && next_c == '/' {
+                    lex_advance_ascii(mut lx, 2u64)
+                    out.push(simple_tok(.FloorDiv, lex_span(lx, old_loc)))
+                } else if c == '*' && next_c == '*' {
+                    lex_advance_ascii(mut lx, 2u64)
+                    out.push(simple_tok(.Pow, lex_span(lx, old_loc)))
+                } else if c == '=' && next_c == '=' {
+                    lex_advance_ascii(mut lx, 2u64)
+                    out.push(simple_tok(.Eq, lex_span(lx, old_loc)))
+                } else if c == '!' && next_c == '=' {
+                    lex_advance_ascii(mut lx, 2u64)
+                    out.push(simple_tok(.Ne, lex_span(lx, old_loc)))
+                } else if c == '>' && next_c == '=' {
+                    lex_advance_ascii(mut lx, 2u64)
+                    out.push(simple_tok(.Gte, lex_span(lx, old_loc)))
+                } else if c == '<' && next_c == '=' {
+                    lex_advance_ascii(mut lx, 2u64)
+                    out.push(simple_tok(.Lte, lex_span(lx, old_loc)))
+                } else if c == '+' {
+                    lex_advance_ascii(mut lx, 1u64)
+                    out.push(simple_tok(.Plus, lex_span(lx, old_loc)))
+                } else if c == '-' {
+                    lex_advance_ascii(mut lx, 1u64)
+                    out.push(simple_tok(.Minus, lex_span(lx, old_loc)))
+                } else if c == '*' {
+                    lex_advance_ascii(mut lx, 1u64)
+                    out.push(simple_tok(.Mul, lex_span(lx, old_loc)))
+                } else if c == '/' {
+                    lex_advance_ascii(mut lx, 1u64)
+                    out.push(simple_tok(.Div, lex_span(lx, old_loc)))
+                } else if c == '%' {
+                    lex_advance_ascii(mut lx, 1u64)
+                    out.push(simple_tok(.Mod, lex_span(lx, old_loc)))
+                } else if c == ':' {
+                    lex_advance_ascii(mut lx, 1u64)
+                    out.push(simple_tok(.Colon, lex_span(lx, old_loc)))
+                } else if c == '~' {
+                    lex_advance_ascii(mut lx, 1u64)
+                    out.push(simple_tok(.Tilde, lex_span(lx, old_loc)))
+                } else if c == '=' {
+                    lex_advance_ascii(mut lx, 1u64)
+                    out.push(simple_tok(.Assign, lex_span(lx, old_loc)))
+                } else if c == '>' {
+                    lex_advance_ascii(mut lx, 1u64)
+                    out.push(simple_tok(.Gt, lex_span(lx, old_loc)))
+                } else if c == '<' {
+                    lex_advance_ascii(mut lx, 1u64)
+                    out.push(simple_tok(.Lt, lex_span(lx, old_loc)))
+                } else if c == '[' {
+                    lx.paren_balance += 1i64
+                    lex_advance_ascii(mut lx, 1u64)
+                    out.push(simple_tok(.BracketOpen, lex_span(lx, old_loc)))
+                } else if c == ']' {
+                    lx.paren_balance -= 1i64
+                    lex_advance_ascii(mut lx, 1u64)
+                    out.push(simple_tok(.BracketClose, lex_span(lx, old_loc)))
+                } else if c == '{' {
+                    lx.paren_balance += 1i64
+                    lex_advance_ascii(mut lx, 1u64)
+                    out.push(simple_tok(.BraceOpen, lex_span(lx, old_loc)))
+                } else if c == '}' {
+                    lx.paren_balance -= 1i64
+                    lex_advance_ascii(mut lx, 1u64)
+                    out.push(simple_tok(.BraceClose, lex_span(lx, old_loc)))
                 } else {
-                    fail lex_error(lx, "unexpected character")
+                    fail lex_error(lx, filename, "unexpected character")
                 }
             },
         }

@@ -63,6 +63,14 @@ priv fn op_neg(v: Value) -> Value fails { Error } {
 /// Addition `+`: numbers, string concatenation (safety-aware), list concatenation.
 priv fn op_add(a: Value, b: Value, auto_escape: AutoEscape, undef: UndefinedBehavior) -> Value fails { Error } {
     match (a, b) {
+        (.Int(ia), .Int(ib)) => {
+            let sum = try {
+                ia.checked_add(ib)?
+            } catch {
+                std.Overflow {} => fail make_error(.InvalidOperation, "integer overflow in add")
+            }
+            .Int(sum)
+        },
         (.Str(_) | .SafeStr(_), .Str(_) | .SafeStr(_)) => {
             op_concat(a, b, auto_escape, undef)?
         },
@@ -98,6 +106,14 @@ priv fn op_add(a: Value, b: Value, auto_escape: AutoEscape, undef: UndefinedBeha
 
 /// Subtraction `-`.
 priv fn op_sub(a: Value, b: Value) -> Value fails { Error } {
+    if a is .Int(ia) && b is .Int(ib) {
+        let diff = try {
+            ia.checked_sub(ib)?
+        } catch {
+            std.Overflow {} => fail make_error(.InvalidOperation, "integer overflow in sub")
+        }
+        return .Int(diff)
+    }
     match (val_as_int_or_bool(a), val_as_int_or_bool(b)) {
         (.Some(ia), .Some(ib)) => {
             let diff = try {
@@ -154,6 +170,14 @@ priv fn repeat_seq(xs: Vec<Value>, count: i64) -> Value fails { Error } {
 /// Multiplication `*`: numeric multiply, string repetition, list repetition.
 priv fn op_mul(a: Value, b: Value) -> Value fails { Error } {
     match (a, b) {
+        (.Int(ia), .Int(ib)) => {
+            let prod = try {
+                ia.checked_mul(ib)?
+            } catch {
+                std.Overflow {} => fail make_error(.InvalidOperation, "integer overflow in mul")
+            }
+            .Int(prod)
+        },
         (.Str(s), .Int(n)) => repeat_str(s, n, false)?,
         (.SafeStr(s), .Int(n)) => repeat_str(s, n, true)?,
         (.Int(n), .Str(s)) => repeat_str(s, n, false)?,
@@ -208,6 +232,21 @@ priv fn op_div(a: Value, b: Value) -> Value fails { Error } {
 
 /// Floor division `//` matching Python / MiniJinja semantics.
 priv fn op_floor_div(a: Value, b: Value) -> Value fails { Error } {
+    if a is .Int(ia) && b is .Int(ib) {
+        if ia >= 0i64 && ib > 0i64 {
+            return .Int(ia / ib)
+        }
+        if ib == 0i64 {
+            fail make_error(.InvalidOperation, "division by zero")
+        }
+        if ia == std.i64.MIN && ib == -1i64 {
+            fail make_error(.InvalidOperation, "integer overflow in floor division")
+        }
+        let q: i64 = ia / ib
+        let r: i64 = ia % ib
+        let adj: i64 = if r != 0i64 && ((r < 0i64) != (ib < 0i64)) { q - 1i64 } else { q }
+        return .Int(adj)
+    }
     match (val_as_int_or_bool(a), val_as_int_or_bool(b)) {
         (.Some(ia), .Some(ib)) => {
             if ib == 0i64 {
@@ -240,6 +279,20 @@ priv fn op_floor_div(a: Value, b: Value) -> Value fails { Error } {
 
 /// Modulo `%` matching Python / MiniJinja floor-remainder semantics.
 priv fn op_rem(a: Value, b: Value) -> Value fails { Error } {
+    if a is .Int(ia) && b is .Int(ib) {
+        if ia >= 0i64 && ib > 0i64 {
+            return .Int(ia % ib)
+        }
+        if ib == 0i64 {
+            fail make_error(.InvalidOperation, "division by zero")
+        }
+        if ia == std.i64.MIN && ib == -1i64 {
+            return .Int(0i64)
+        }
+        let r: i64 = ia % ib
+        let adj: i64 = if r != 0i64 && ((r < 0i64) != (ib < 0i64)) { r + ib } else { r }
+        return .Int(adj)
+    }
     match (val_as_int_or_bool(a), val_as_int_or_bool(b)) {
         (.Some(ia), .Some(ib)) => {
             if ib == 0i64 {
@@ -359,29 +412,47 @@ priv fn op_contains(
             false
         },
         .Map(entries) => {
-            let key: str = match needle.as_str_view() {
-                .Some(s) => s.to_owned(),
-                .None => needle.to_display_str(),
+            match needle.as_str_view() {
+                .Some(key) => {
+                    for e in entries {
+                        if e.key == key {
+                            return true
+                        }
+                    }
+                    false
+                },
+                .None => {
+                    let key = needle.to_display_str()
+                    for e in entries {
+                        if e.key == key {
+                            return true
+                        }
+                    }
+                    false
+                },
             }
-            for e in entries {
-                if e.key == key {
-                    return true
-                }
-            }
-            false
         },
         .Namespace(id) => {
             if id >= namespaces.len() { return false }
-            let key: str = match needle.as_str_view() {
-                .Some(s) => s.to_owned(),
-                .None => needle.to_display_str(),
+            match needle.as_str_view() {
+                .Some(key) => {
+                    for e in namespaces[id].entries {
+                        if e.key == key {
+                            return true
+                        }
+                    }
+                    false
+                },
+                .None => {
+                    let key = needle.to_display_str()
+                    for e in namespaces[id].entries {
+                        if e.key == key {
+                            return true
+                        }
+                    }
+                    false
+                },
             }
-            for e in namespaces[id].entries {
-                if e.key == key {
-                    return true
-                }
-            }
-            false
         },
         _ => fail make_error(
             .InvalidOperation,
@@ -534,30 +605,86 @@ priv fn val_get_item(
             }
         },
         .Map(entries) => {
-            let key: str = match idx.as_str_view() {
-                .Some(s) => s.to_owned(),
-                .None => idx.to_display_str(),
+            match idx.as_str_view() {
+                .Some(key) => {
+                    for e in entries {
+                        if e.key == key {
+                            return e.value.clone()
+                        }
+                    }
+                    .Undefined
+                },
+                .None => {
+                    let key = idx.to_display_str()
+                    for e in entries {
+                        if e.key == key {
+                            return e.value.clone()
+                        }
+                    }
+                    .Undefined
+                },
             }
+        },
+        .Namespace(id) => {
+            if id < namespaces.len() {
+                match idx.as_str_view() {
+                    .Some(key) => {
+                        for e in namespaces[id].entries {
+                            if e.key == key {
+                                return e.value.clone()
+                            }
+                        }
+                    },
+                    .None => {
+                        let key = idx.to_display_str()
+                        for e in namespaces[id].entries {
+                            if e.key == key {
+                                return e.value.clone()
+                            }
+                        }
+                    },
+                }
+            }
+            .Undefined
+        },
+        _ => .Undefined,
+    }
+}
+
+/// Lookup one attribute/index step on a borrowed `Value` without cloning the container.
+priv fn val_get_path_step(v: Value, part: str, namespaces: [NamespaceObj]) -> Value {
+    match v {
+        .Map(entries) => {
             for e in entries {
-                if e.key == key {
+                if e.key == part {
                     return e.value.clone()
                 }
             }
             .Undefined
         },
         .Namespace(id) => {
-            let key: str = match idx.as_str_view() {
-                .Some(s) => s.to_owned(),
-                .None => idx.to_display_str(),
-            }
             if id < namespaces.len() {
                 for e in namespaces[id].entries {
-                    if e.key == key {
+                    if e.key == part {
                         return e.value.clone()
                     }
                 }
             }
             .Undefined
+        },
+        .Seq(items) => {
+            let idx_opt: Option<i64> = try {
+                .Some(std.num.parse_i64(part)?)
+            } catch {
+                std.Malformed { .. } | std.Overflow {} => .None
+            }
+            if idx_opt is .Some(i) {
+                let n: i64 = items.len().to_i64()
+                let adj: i64 = if i < 0i64 { n + i } else { i }
+                if adj >= 0i64 && adj < n { items[adj.to_u64()].clone() } else { .Undefined }
+            } else {
+                .Undefined
+            }
         },
         _ => .Undefined,
     }
@@ -569,51 +696,23 @@ priv fn val_get_path(
     path: str,
     namespaces: [NamespaceObj],
 ) -> Value {
+    if v.is_undefined() || v.is_none() {
+        return .Undefined
+    }
+    // Fast path for single-segment attribute names (no `.split` allocation and no root clone).
+    if !path.contains(".") {
+        return val_get_path_step(v, path, namespaces)
+    }
     let parts = path.split(".")
-    let cur = v.clone()
-    for part in parts {
+    if parts.is_empty() {
+        return v.clone()
+    }
+    let cur = val_get_path_step(v, parts[0], namespaces)
+    for i in 1u64..parts.len() {
         if cur.is_undefined() || cur.is_none() {
             return .Undefined
         }
-        cur = match cur {
-            .Map(entries) => {
-                let found: Value = .Undefined
-                for e in entries {
-                    if e.key == part {
-                        found = e.value.clone()
-                        break
-                    }
-                }
-                found
-            },
-            .Namespace(id) => {
-                let found: Value = .Undefined
-                if id < namespaces.len() {
-                    for e in namespaces[id].entries {
-                        if e.key == part {
-                            found = e.value.clone()
-                            break
-                        }
-                    }
-                }
-                found
-            },
-            .Seq(items) => {
-                let idx_opt: Option<i64> = try {
-                    .Some(std.num.parse_i64(part)?)
-                } catch {
-                    std.Malformed { .. } | std.Overflow {} => .None
-                }
-                if idx_opt is .Some(i) {
-                    let n: i64 = items.len().to_i64()
-                    let adj: i64 = if i < 0i64 { n + i } else { i }
-                    if adj >= 0i64 && adj < n { items[adj.to_u64()].clone() } else { .Undefined }
-                } else {
-                    .Undefined
-                }
-            },
-            _ => .Undefined,
-        }
+        cur = val_get_path_step(cur, parts[i], namespaces)
     }
     cur
 }
