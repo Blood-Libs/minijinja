@@ -1,8 +1,18 @@
 # minijinja (Blood)
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/minijinja@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left">[![CI](https://github.com/Blood-Libs/minijinja/actions/workflows/ci.yml/badge.svg)](https://github.com/Blood-Libs/minijinja/actions/workflows/ci.yml) ![Blood v0.0.26](https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg) ![caps: []](https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg) ![0 unsafe](https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg) ![wasm32 0 imports](https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg) ![Apache-2.0](https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg)</p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/minijinja@v0.2.0`
+> **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Text, Unicode & Templates
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.188 ms | 0.407 ms | **Blood 2.17× faster** |
+| WASM32 `Oz` gz | 182.1 KiB | 229.3 KiB | -21% |
+| Native ELF / RSS | 758.1 KiB / 2468 KiB | 1256.4 KiB / 3364 KiB | -40% ELF |
+| LLVM Tests | 44/44 passed (1.70s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Pure-Blood port of Rust's [`mitsuhiko/minijinja`](https://github.com/mitsuhiko/minijinja) Jinja2 template engine for **Blood `v0.0.26`**.
 
@@ -22,7 +32,7 @@ Package {
     src: "."
     caps: []
     deps: [
-        Dep { name: "minijinja", source: .Git { url: "https://github.com/blood-libs/minijinja.git", tag: "v0.1.0" }, caps: [] }
+        Dep { name: "minijinja", source: .Git { url: "https://github.com/Blood-Libs/minijinja.git", tag: "v0.2.0" }, caps: [] }
     ]
 }
 ```
@@ -156,7 +166,7 @@ blood lint
 <!-- blood-libs:benchmarks:start -->
 ## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `mitsuhiko/minijinja` 3.1.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`4073554972409097289`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `mitsuhiko/minijinja` 3.1.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`4073554972409097289`), ABBA interleaving, and `5×` liveness gates. Full harness and all 340 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Parse, compile, and render an HTML Jinja2 template (loops, conditionals, filters, macros, autoescaping) over 120 tabular records (45,007 B HTML output).
 
