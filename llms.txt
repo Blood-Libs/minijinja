@@ -1,0 +1,31 @@
+# minijinja (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Jinja2 template engine ported from mitsuhiko/minijinja
+
+- Version: v0.2.0
+- Package name: minijinja
+- Install: `blood pkg add github:Blood-Libs/minijinja@v0.2.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/minijinja
+- Docs: https://blood-libs.github.io/minijinja/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.188 ms vs Rust 0.407 ms (2.17x Rust/Blood)
+- WASM32: Blood 0.303 ms vs Rust 0.678 ms
+- Native ELF: Blood 758.1 KiB vs Rust 1256.4 KiB (-40%)
+- Peak RSS: Blood 2468 KiB vs Rust 3364 KiB (-27%)
+
+## Modules (10 source files, 11075 LOC, 15 pub fn)
+- `ast.blood` (190 LOC, 0 pub fn, 14 pub types)
+- `env.blood` (230 LOC, 3 pub fn, 2 pub types)
+- `escape.blood` (609 LOC, 5 pub fn, 1 pub types)
+- `eval.blood` (2843 LOC, 0 pub fn, 0 pub types)
+- `filters.blood` (1583 LOC, 1 pub fn, 1 pub types)
+- `lexer.blood` (1240 LOC, 1 pub fn, 2 pub types)
+- `ops.blood` (822 LOC, 0 pub fn, 0 pub types)
+- `parser.blood` (1249 LOC, 2 pub fn, 0 pub types)
+- `types.blood` (301 LOC, 0 pub fn, 8 pub types)
+- `value.blood` (792 LOC, 3 pub fn, 4 pub types)
